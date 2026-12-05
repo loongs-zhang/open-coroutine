@@ -95,6 +95,10 @@ impl<I: ConnectSyscall> ConnectSyscall for NioConnectSyscall<I> {
                 break;
             }
         }
+        // A timeout here is our emulation deadline / SO_ERROR result, not a
+        // reason to fail the socket: report WSAEINPROGRESS so the caller can
+        // keep waiting or retry, matching non-blocking connect semantics.
+        // (Same mapping as the unix ETIMEDOUT -> EINPROGRESS path.)
         if r == -1 && Error::last_os_error().raw_os_error() == Some(WSAETIMEDOUT) {
             set_errno(WSAEINPROGRESS.try_into().expect("overflow"));
         }

@@ -97,6 +97,10 @@ impl<I: ConnectSyscall> ConnectSyscall for NioConnectSyscall<I> {
                 break;
             }
         }
+        // A timeout here is our emulation deadline / SO_ERROR result, not a
+        // reason to fail the socket: report EINPROGRESS so the caller can
+        // keep waiting or retry, matching non-blocking connect semantics.
+        // (Same mapping as the windows WSAETIMEDOUT -> WSAEINPROGRESS path.)
         if r == -1 && Error::last_os_error().raw_os_error() == Some(libc::ETIMEDOUT) {
             set_errno(libc::EINPROGRESS);
         }

@@ -188,8 +188,9 @@ Fixed on `bugfix20261201`/`iocp20261202` — see BUGS.md for status. Remaining:
 
 - `Operator::async_cancel` returns `Unsupported`; `CancelIoEx` is
   unimplemented (B2).
-- `connect` timeout still maps `WSAETIMEDOUT` back to `WSAEINPROGRESS`
-  (B7); `connect` itself stays on the NIO path.
+- `connect` timeout maps `WSAETIMEDOUT` back to `WSAEINPROGRESS` — verified
+  intentional (retryable in-progress semantics, same as unix `ETIMEDOUT` →
+  `EINPROGRESS`); `connect` itself stays on the NIO path.
 - `OVERLAPPED_SOCKETS` entries are never removed on `closesocket` — a
   recycled fd could pass the overlapped check for a non-overlapped socket.
 
@@ -243,8 +244,9 @@ on master:
 - IOCP backend covers the socket data plane (`accept`/`WSAAccept`/`recv`/
   `send`/`WSARecv`/`WSASend`); `connect`, file IO, `select`/`WSAPoll` stay
   NIO — BUGS.md B9.
-- `connect` maps `WSAETIMEDOUT` back to `WSAEINPROGRESS` on timeout
-  (`core/src/syscall/windows/connect.rs`, BUGS.md B7).
+- `connect` maps `WSAETIMEDOUT` back to `WSAEINPROGRESS` on timeout —
+  intentional, documented at `core/src/syscall/windows/connect.rs` (B7,
+  wontfix).
 - `select`/`WSAPoll` NIO emulation edge cases are not exhaustively verified
   (BUGS.md B8).
 
