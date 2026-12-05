@@ -15,7 +15,7 @@ use windows_sys::Win32::Networking::WinSock::{
     AcceptEx, INVALID_SOCKET, LPCONDITIONPROC, LPWSAOVERLAPPED_COMPLETION_ROUTINE, SEND_RECV_FLAGS,
     SO_PROTOCOL_INFO, SO_UPDATE_ACCEPT_CONTEXT, SOCKADDR, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
     SOL_SOCKET, WSA_FLAG_OVERLAPPED, WSA_IO_PENDING, WSABUF, WSAEINPROGRESS, WSAEINVAL,
-    WSAENETDOWN, WSAGetLastError, WSAPROTOCOL_INFOW, closesocket, getsockopt,
+    WSAENETDOWN, WSAGetLastError, WSAPROTOCOL_INFOW, getsockopt,
 };
 use windows_sys::Win32::Storage::FileSystem::SetFileCompletionNotificationModes;
 use windows_sys::Win32::System::IO::{
@@ -72,7 +72,7 @@ pub(crate) static OVERLAPPED_SOCKETS: Lazy<DashSet<SOCKET>> = Lazy::new(DashSet:
 /// only be bound to one completion port; this distinguishes "already bound to
 /// us" (duplicate bind, safe to proceed) from "bound elsewhere" such as the
 /// mio selector's port (completions would be delivered where we never look).
-static BOUND_SOCKETS: Lazy<DashSet<SOCKET>> = Lazy::new(DashSet::new);
+pub(crate) static BOUND_SOCKETS: Lazy<DashSet<SOCKET>> = Lazy::new(DashSet::new);
 
 #[repr(C)]
 #[derive(Debug)]
@@ -327,7 +327,8 @@ impl<'o> Operator<'o> {
                     // Reclaim the leaked overlapped and close the pending
                     // socket before reporting the error.
                     Self::reclaim(std::ptr::from_mut(overlapped));
-                    _ = closesocket(socket);
+                    // `closesocket` is hooked: use the registered original.
+                    _ = (*windows::closesocket)(socket);
                     _ = OVERLAPPED_SOCKETS.remove(&socket);
                     return Err(Error::other(format!(
                         "add {syscall_name} operation failed with {errno}"

@@ -165,10 +165,10 @@ ops on untracked sockets are rejected so the caller falls back to NIO
 ### Operator and hooked Winsock APIs — known hazard
 
 The hook patches `WSARecv`, `WSASend`, `WSASocketW`, `setsockopt`, `accept`,
-`WSAAccept`, `connect`, `ioctlsocket`, `listen`, `recv`, `send`, `shutdown`,
-`socket`, `select`, `WSAPoll`, `Sleep`, `CreateFileW`, `SetFilePointerEx`
-(see `hook/src/syscall/windows.rs`). Inside the hook DLL, calls to these
-names resolve to the **hooked** entry points.
+`WSAAccept`, `closesocket`, `connect`, `ioctlsocket`, `listen`, `recv`, `send`,
+`shutdown`, `socket`, `select`, `WSAPoll`, `Sleep`, `CreateFileW`,
+`SetFilePointerEx` (see `hook/src/syscall/windows.rs`). Inside the hook DLL,
+calls to these names resolve to the **hooked** entry points.
 
 Hooked names must never be called by name from inside core — inside the hook
 DLL they resolve to the **hooked** entry points and re-enter the syscall
@@ -191,8 +191,6 @@ Fixed on `bugfix20261201`/`iocp20261202` — see BUGS.md for status. Remaining:
 - `connect` timeout maps `WSAETIMEDOUT` back to `WSAEINPROGRESS` — verified
   intentional (retryable in-progress semantics, same as unix `ETIMEDOUT` →
   `EINPROGRESS`); `connect` itself stays on the NIO path.
-- `OVERLAPPED_SOCKETS` entries are never removed on `closesocket` — a
-  recycled fd could pass the overlapped check for a non-overlapped socket.
 
 ### Return-value semantics must match the real syscall
 

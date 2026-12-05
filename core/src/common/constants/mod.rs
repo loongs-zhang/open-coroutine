@@ -123,6 +123,8 @@ pub enum SyscallName {
     WSAAccept,
     shutdown,
     close,
+    #[cfg(windows)]
+    closesocket,
     socket,
     #[cfg(windows)]
     WSASocketW,
