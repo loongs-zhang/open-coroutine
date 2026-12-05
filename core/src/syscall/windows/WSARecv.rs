@@ -61,6 +61,20 @@ impl<I: WSARecvSyscall> WSARecvSyscall for IocpWSARecvSyscall<I> {
         use crate::common::constants::{CoroutineState, SyscallState};
         use crate::scheduler::{SchedulableCoroutine, SchedulableSuspender};
 
+        // Overlapped submissions on a non-blocking socket stay pending
+        // instead of failing with WSAEWOULDBLOCK; defer to NIO.
+        if crate::syscall::is_non_blocking(fd) {
+            return self.inner.WSARecv(
+                fd,
+                buf,
+                dwbuffercount,
+                lpnumberofbytesrecvd,
+                lpflags,
+                lpoverlapped,
+                lpcompletionroutine,
+            );
+        }
+
         if let Ok(arc) = crate::net::EventLoops::WSARecv(
             fd,
             buf,
