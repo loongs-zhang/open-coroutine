@@ -9,7 +9,8 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, FALSE, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, FALSE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    RtlNtStatusToDosError,
 };
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AcceptEx, IN_ADDR, IN6_ADDR, INVALID_SOCKET, LPCONDITIONPROC,
@@ -19,9 +20,10 @@ use windows_sys::Win32::Networking::WinSock::{
     WSA_FLAG_OVERLAPPED, WSA_IO_PENDING, WSABUF, WSAEINPROGRESS, WSAEINVAL, WSAENETDOWN,
     WSAGetLastError, WSAID_CONNECTEX, WSAIoctl, WSAPROTOCOL_INFOW, bind, getsockopt,
 };
-use windows_sys::Win32::Storage::FileSystem::SetFileCompletionNotificationModes;
+use windows_sys::Win32::Storage::FileSystem::{FILE_CURRENT, SetFileCompletionNotificationModes};
 use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED, OVERLAPPED_ENTRY,
+    PostQueuedCompletionStatus,
 };
 use windows_sys::Win32::System::WindowsProgramming::FILE_SKIP_SET_EVENT_ON_HANDLE;
 use windows_sys::core::{PCSTR, PSTR};
@@ -54,6 +56,11 @@ pub(crate) struct Overlapped {
     /// Must stay alive until the IOCP completion is dequeued.
     #[educe(Debug(ignore))]
     accept_buf: [u8; 128],
+    /// Owned storage for the `lpNumberOfBytesRead`/`lpNumberOfBytesWritten`
+    /// out-parameter of file operations. Must stay alive until the IOCP
+    /// completion is dequeued.
+    #[educe(Debug(ignore))]
+    transferred: u32,
 }
 
 impl Default for Overlapped {
@@ -75,6 +82,13 @@ pub(crate) static OVERLAPPED_SOCKETS: Lazy<DashSet<SOCKET>> = Lazy::new(DashSet:
 /// us" (duplicate bind, safe to proceed) from "bound elsewhere" such as the
 /// mio selector's port (completions would be delivered where we never look).
 pub(crate) static BOUND_SOCKETS: Lazy<DashSet<SOCKET>> = Lazy::new(DashSet::new);
+
+/// File/device handles opened with `FILE_FLAG_OVERLAPPED` by the hooked
+/// `CreateFileW`, stored as `usize` because raw `HANDLE` pointers are not
+/// `Sync`. Synchronous-style `ReadFile`/`WriteFile` calls on these handles
+/// must be submitted as overlapped operations because the real API rejects a
+/// NULL `lpOverlapped` on overlapped handles.
+pub(crate) static OVERLAPPED_HANDLES: Lazy<DashSet<usize>> = Lazy::new(DashSet::new);
 
 #[repr(C)]
 #[derive(Debug)]
@@ -245,6 +259,9 @@ impl<'o> Operator<'o> {
                                 -c_longlong::from(err)
                             }
                         }
+                        SyscallName::ReadFile | SyscallName::WriteFile => {
+                            Self::file_cqe_result(&cqe, entry.dwNumberOfBytesTransferred)
+                        }
                         // `error!` expands to nothing without the `log` feature,
                         // leaving `other` unused in that configuration.
                         #[allow(unused_variables)]
@@ -262,6 +279,35 @@ impl<'o> Operator<'o> {
         }
         let cost = Instant::now().saturating_duration_since(start_time);
         Ok((cq.len(), cq, timeout.map(|t| t.saturating_sub(cost))))
+    }
+
+    /// Resolve a completed file operation: failures arrive as an NTSTATUS in
+    /// `OVERLAPPED.Internal`, successes as the transferred byte count.
+    /// Overlapped file I/O does not move the file position, so it is advanced
+    /// here to match the synchronous semantics callers expect; the call fails
+    /// silently on unpositioned handles such as pipes.
+    fn file_cqe_result(cqe: &Overlapped, transferred: u32) -> c_longlong {
+        let status = u32::try_from(cqe.base.Internal & 0xFFFF_FFFF)
+            .expect("masked NTSTATUS")
+            .cast_signed();
+        // A synchronous ReadFile at EOF returns TRUE with zero bytes; the
+        // overlapped completion reports the same condition as
+        // STATUS_END_OF_FILE, which must not surface as an error.
+        if status != 0 && status != windows_sys::Win32::Foundation::STATUS_END_OF_FILE {
+            return -c_longlong::from(unsafe { RtlNtStatusToDosError(status) });
+        }
+        let bytes = c_longlong::from(transferred);
+        if bytes > 0 {
+            unsafe {
+                _ = (*windows::SetFilePointerEx)(
+                    cqe.from_fd as HANDLE,
+                    bytes,
+                    std::ptr::null_mut(),
+                    FILE_CURRENT,
+                );
+            }
+        }
+        bytes
     }
 
     pub(crate) fn async_cancel(_user_data: u64) -> std::io::Result<()> {
@@ -708,6 +754,114 @@ impl<'o> Operator<'o> {
                     return Err(Error::other(format!(
                         "add connect operation failed with {errno}"
                     )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ReadFile(
+        &self,
+        user_data: u64,
+        hfile: HANDLE,
+        buf: *mut u8,
+        len: u32,
+    ) -> std::io::Result<()> {
+        self.file_op(user_data, hfile, buf, len, SyscallName::ReadFile, false)
+    }
+
+    pub(crate) fn WriteFile(
+        &self,
+        user_data: u64,
+        hfile: HANDLE,
+        buf: *const u8,
+        len: u32,
+    ) -> std::io::Result<()> {
+        self.file_op(
+            user_data,
+            hfile,
+            buf.cast_mut(),
+            len,
+            SyscallName::WriteFile,
+            true,
+        )
+    }
+
+    /// Submit a synchronous-style `ReadFile`/`WriteFile` as an overlapped
+    /// operation. The real file position is resolved up front because
+    /// overlapped operations take an explicit offset and do not move it;
+    /// `do_select` advances the position once the completion arrives.
+    fn file_op(
+        &self,
+        user_data: u64,
+        hfile: HANDLE,
+        buf: *mut u8,
+        len: u32,
+        syscall_name: SyscallName,
+        write: bool,
+    ) -> std::io::Result<()> {
+        if !OVERLAPPED_HANDLES.contains(&(hfile as usize)) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "handle does not support overlapped I/O",
+            ));
+        }
+        self.add_handle(hfile)?;
+        unsafe {
+            // Unpositioned handles (pipes, devices) reject SetFilePointerEx;
+            // their overlapped offset fields are ignored anyway.
+            let mut pos = 0i64;
+            let seekable =
+                (*windows::SetFilePointerEx)(hfile, 0, std::ptr::from_mut(&mut pos), FILE_CURRENT)
+                    != 0;
+            let overlapped = Self::new_overlapped(user_data, hfile as SOCKET, syscall_name);
+            if seekable {
+                overlapped.base.Anonymous.Anonymous.Offset =
+                    u32::try_from(pos & 0xFFFF_FFFF).expect("masked offset");
+                overlapped.base.Anonymous.Anonymous.OffsetHigh =
+                    u32::try_from((pos >> 32) & 0xFFFF_FFFF).expect("masked offset");
+            }
+            // `buf` and `overlapped.transferred` must outlive the operation:
+            // the former is caller-owned per the ReadFile/WriteFile contract,
+            // the latter lives inside `overlapped` until the completion is
+            // dequeued.
+            let ret = if write {
+                (*windows::WriteFile)(
+                    hfile,
+                    buf.cast_const(),
+                    len,
+                    std::ptr::from_mut(&mut overlapped.transferred),
+                    std::ptr::from_mut(overlapped).cast(),
+                )
+            } else {
+                (*windows::ReadFile)(
+                    hfile,
+                    buf,
+                    len,
+                    std::ptr::from_mut(&mut overlapped.transferred),
+                    std::ptr::from_mut(overlapped).cast(),
+                )
+            };
+            if ret == 0 {
+                let errno = GetLastError();
+                if ERROR_IO_PENDING != errno {
+                    crate::error!("file_op submit failed: {syscall_name} errno={errno}");
+                    Self::reclaim(std::ptr::from_mut(overlapped));
+                    return Err(Error::from_raw_os_error(errno.cast_signed()));
+                }
+            } else {
+                // Synchronous completion posts no IOCP packet; queue one
+                // ourselves so the waiter observes the same completion path.
+                overlapped.base.Internal = 0;
+                if PostQueuedCompletionStatus(
+                    self.iocp,
+                    overlapped.transferred,
+                    self.cpu,
+                    std::ptr::from_ref(&overlapped.base),
+                ) == 0
+                {
+                    Self::reclaim(std::ptr::from_mut(overlapped));
+                    return Err(Error::last_os_error());
                 }
             }
         }

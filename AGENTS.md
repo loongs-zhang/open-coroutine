@@ -147,8 +147,13 @@ With `feature = "iocp"` the socket data plane is wired: `accept`/`WSAAccept`
 and `WSARecv`/`WSASend` (hand-written `Iocp*` impls — their success return is
 0 with the byte count written through `lpnumberofbytes*`, not the transferred
 count the macros return). `connect` uses `ConnectEx` (TCP sockets on the
-IOCP path; UDP and non-blocking sockets fall back to NIO). `select`,
-`WSAPoll`, file IO, etc. remain `Facade -> Nio -> Raw`. `socket`/`WSASocketW` create `WSA_FLAG_OVERLAPPED`
+IOCP path; UDP and non-blocking sockets fall back to NIO). File IO is wired:
+`CreateFileW` forces `FILE_FLAG_OVERLAPPED` on disk/pipe handles (tracked in
+`net::operator::windows::OVERLAPPED_HANDLES`), and sync-style `ReadFile`/
+`WriteFile` on tracked handles run as real overlapped ops
+(`IocpReadFileSyscall`/`IocpWriteFileSyscall` — also hand-written, BOOL
+success return). `select`, `WSAPoll`, `SetFilePointerEx`, etc. remain
+`Facade -> Nio -> Raw`. `socket`/`WSASocketW` create `WSA_FLAG_OVERLAPPED`
 sockets tracked in `net::operator::windows::OVERLAPPED_SOCKETS`; overlapped
 ops on untracked sockets are rejected so the caller falls back to NIO
 (BUGS.md B9).
@@ -167,9 +172,15 @@ ops on untracked sockets are rejected so the caller falls back to NIO
 
 The hook patches `WSARecv`, `WSASend`, `WSASocketW`, `setsockopt`, `accept`,
 `WSAAccept`, `closesocket`, `connect`, `ioctlsocket`, `listen`, `recv`, `send`,
-`shutdown`, `socket`, `select`, `WSAPoll`, `Sleep`, `CreateFileW`,
-`SetFilePointerEx` (see `hook/src/syscall/windows.rs`). Inside the hook DLL,
+`shutdown`, `socket`, `select`, `WSAPoll`, `Sleep`, `CreateFileW`, `ReadFile`,
+`WriteFile`, `SetFilePointerEx`, `CloseHandle` (see
+`hook/src/syscall/windows.rs`). Inside the hook DLL,
 calls to these names resolve to the **hooked** entry points.
+
+`CloseHandle` is the exception: its detour bypasses the dispatch chain
+entirely (real call + `OVERLAPPED_HANDLES` cleanup only) because it runs
+during TLS teardown where coroutine TLS is already gone — dispatch would
+panic (BUGS.md B14).
 
 Hooked names must never be called by name from inside core — inside the hook
 DLL they resolve to the **hooked** entry points and re-enter the syscall
@@ -204,10 +215,12 @@ different semantics, fix the implementation — do not bend tests to fit.
 The hand-written `Iocp*` impls are `IocpAcceptSyscall` (`accept.rs`, success
 return is a socket handle), `IocpWSARecvSyscall` and `IocpWSASendSyscall`
 (success return is 0; the byte count goes to `lpnumberofbytesrecvd`/
-`lpnumberofbytessent`) — none can use the `impl_iocp_read!`/
-`impl_iocp_write!` macros, which always return the transferred count. Any
-future `Iocp*` impl for a syscall whose success return is not a byte count
-needs the same hand-written pattern.
+`lpnumberofbytessent`), and `IocpReadFileSyscall`/`IocpWriteFileSyscall`
+(success return is BOOL with the byte count written through
+`lpnumberofbytesread`/`lpnumberofbyteswritten`) — none can use the
+`impl_iocp_read!`/`impl_iocp_write!` macros, which always return the
+transferred count. Any future `Iocp*` impl for a syscall whose success
+return is not a byte count needs the same hand-written pattern.
 
 ## Pitfalls already hit (do not repeat)
 
@@ -241,8 +254,10 @@ on master:
 - Windows preemptive mode is flaky (arbitrary-point stack hijack vs
   non-reentrant stdio; fails on master CI) — BUGS.md B1.
 - IOCP backend covers the socket data plane (`accept`/`WSAAccept`/`recv`/
-  `send`/`WSARecv`/`WSASend`/`connect` via `ConnectEx`); file IO,
-  `select`/`WSAPoll` stay NIO — BUGS.md B9.
+  `send`/`WSARecv`/`WSASend`/`connect` via `ConnectEx`) and sync-style file
+  IO (`ReadFile`/`WriteFile` on `FILE_FLAG_OVERLAPPED` handles forced by
+  `CreateFileW`); `SetFilePointerEx`, `select`/`WSAPoll`,
+  `async_cancel`/`CancelIoEx` stay NIO/unimplemented — BUGS.md B9.
 - `connect` maps `WSAETIMEDOUT` back to `WSAEINPROGRESS` on timeout —
   intentional, documented at `core/src/syscall/windows/connect.rs` (B7,
   wontfix).

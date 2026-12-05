@@ -91,6 +91,49 @@ unsafe fn attach() -> std::io::Result<()> {
             htemplatefile: HANDLE,
         ) -> HANDLE
     );
+    // CloseHandle is hooked for IOCP handle-table cleanup only — it has no
+    // async semantics, so the detour calls the real entry point directly and
+    // never enters the syscall dispatch chain. Dispatch would be actively
+    // harmful here: CloseHandle runs during thread/TLS teardown where the
+    // coroutine TLS is already destroyed and `SchedulableCoroutine::current()`
+    // would panic across the FFI boundary (observed as STATUS_STACK_BUFFER_OVERRUN
+    // at process exit). See BUGS.md.
+    _ = CLOSEHANDLE.get_or_init(|| unsafe {
+        let ptr = minhook::MinHook::create_hook_api(
+            "kernel32.dll",
+            "CloseHandle",
+            close_handle_detour as _,
+        )
+        .unwrap_or_else(|_| panic!("hook CloseHandle failed !"));
+        assert!(!ptr.is_null(), "syscall \"CloseHandle\" not found !");
+        open_coroutine_core::common::constants::register_real_syscall(
+            open_coroutine_core::common::constants::SyscallName::CloseHandle,
+            ptr as usize,
+        );
+        std::mem::transmute(ptr)
+    });
+    impl_hook!(
+        "kernel32.dll",
+        READFILE,
+        ReadFile(
+            hfile: HANDLE,
+            lpbuffer: *mut u8,
+            nnumberofbytestoread: u32,
+            lpnumberofbytesread: *mut u32,
+            lpoverlapped: *mut OVERLAPPED,
+        ) -> BOOL
+    );
+    impl_hook!(
+        "kernel32.dll",
+        WRITEFILE,
+        WriteFile(
+            hfile: HANDLE,
+            lpbuffer: *const u8,
+            nnumberofbytestowrite: u32,
+            lpnumberofbyteswritten: *mut u32,
+            lpoverlapped: *mut OVERLAPPED,
+        ) -> BOOL
+    );
     impl_hook!(
         "kernel32.dll",
         SETFILEPOINTEREX,
@@ -224,4 +267,23 @@ unsafe fn attach() -> std::io::Result<()> {
     // Enable the hook
     unsafe { minhook::MinHook::enable_all_hooks() }
         .map_err(|_| Error::other("init all hooks failed !"))
+}
+
+static CLOSEHANDLE: once_cell::sync::OnceCell<extern "system" fn(HANDLE) -> BOOL> =
+    once_cell::sync::OnceCell::new();
+
+#[allow(non_snake_case)]
+extern "system" fn close_handle_detour(hobject: HANDLE) -> BOOL {
+    let fn_ptr = CLOSEHANDLE
+        .get()
+        .unwrap_or_else(|| panic!("hook CloseHandle failed !"));
+    let ret = fn_ptr(hobject);
+    if ret != 0 {
+        // A recycled HANDLE value must not be mistaken for an overlapped
+        // file later; only `Lazy` statics are touched so this stays safe
+        // during TLS teardown.
+        #[cfg(feature = "iocp")]
+        open_coroutine_core::net::forget_overlapped_handle(hobject as usize);
+    }
+    ret
 }

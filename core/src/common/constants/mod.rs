@@ -157,6 +157,12 @@ pub enum SyscallName {
     #[cfg(windows)]
     CreateFileW,
     #[cfg(windows)]
+    ReadFile,
+    #[cfg(windows)]
+    WriteFile,
+    #[cfg(windows)]
+    CloseHandle,
+    #[cfg(windows)]
     SetFilePointerEx,
     #[cfg(windows)]
     WaitOnAddress,

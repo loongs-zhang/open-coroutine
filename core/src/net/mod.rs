@@ -21,6 +21,7 @@ cfg_if::cfg_if! {
 cfg_if::cfg_if! {
     if #[cfg(all(windows, feature = "iocp"))] {
         use std::ffi::c_uint;
+        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::core::{PCSTR, PSTR};
         use windows_sys::Win32::Networking::WinSock::{
             LPCONDITIONPROC, LPWSAOVERLAPPED_COMPLETION_ROUTINE, SEND_RECV_FLAGS, SOCKADDR,
@@ -366,6 +367,8 @@ impl_iocp!(
         lpcompletionroutine: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
     ) -> c_int
 );
+impl_iocp!(ReadFile(hfile: HANDLE, buf: *mut u8, len: u32) -> BOOL);
+impl_iocp!(WriteFile(hfile: HANDLE, buf: *const u8, len: u32) -> BOOL);
 impl_iocp!(send(fd: SOCKET, buf: PCSTR, len: c_int, flags: SEND_RECV_FLAGS) -> c_int);
 impl_iocp!(
     WSASend(
@@ -378,3 +381,16 @@ impl_iocp!(
         lpcompletionroutine: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
     ) -> c_int
 );
+
+/// Drops IOCP tracking state for a file handle that was just closed.
+///
+/// Called from the hook DLL's `CloseHandle` detour, which deliberately
+/// bypasses the syscall dispatch chain: `CloseHandle` runs during thread
+/// and TLS teardown where coroutine TLS is already destroyed, and dispatch
+/// would panic across the FFI boundary. Only touches `Lazy` statics, which
+/// are safe to access at any point in the process lifetime.
+#[cfg(all(windows, feature = "iocp"))]
+#[doc(hidden)]
+pub fn forget_overlapped_handle(hobject: usize) {
+    _ = operator::OVERLAPPED_HANDLES.remove(&hobject);
+}
