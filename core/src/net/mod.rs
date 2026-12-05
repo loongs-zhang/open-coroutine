@@ -344,6 +344,7 @@ macro_rules! impl_iocp {
 }
 
 impl_iocp!(accept(fd: SOCKET, addr: *mut SOCKADDR, len: *mut c_int) -> c_int);
+impl_iocp!(connect(fd: SOCKET, address: *const SOCKADDR, len: c_int) -> c_int);
 impl_iocp!(
     WSAAccept(
         fd: SOCKET,

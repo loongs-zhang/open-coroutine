@@ -2,8 +2,8 @@ use crate::common::constants::{SyscallName, windows};
 use crate::common::{get_timeout_time, now};
 use crate::impl_display_by_debug;
 use dashmap::DashSet;
-use once_cell::sync::Lazy;
-use std::ffi::{c_int, c_longlong, c_uint};
+use once_cell::sync::{Lazy, OnceCell};
+use std::ffi::{c_int, c_longlong, c_uint, c_void};
 use std::io::{Error, ErrorKind};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +12,12 @@ use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, FALSE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    AcceptEx, INVALID_SOCKET, LPCONDITIONPROC, LPWSAOVERLAPPED_COMPLETION_ROUTINE, SEND_RECV_FLAGS,
-    SO_PROTOCOL_INFO, SO_UPDATE_ACCEPT_CONTEXT, SOCKADDR, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
-    SOL_SOCKET, WSA_FLAG_OVERLAPPED, WSA_IO_PENDING, WSABUF, WSAEINPROGRESS, WSAEINVAL,
-    WSAENETDOWN, WSAGetLastError, WSAPROTOCOL_INFOW, getsockopt,
+    AF_INET, AF_INET6, AcceptEx, IN_ADDR, IN6_ADDR, INVALID_SOCKET, LPCONDITIONPROC,
+    LPWSAOVERLAPPED_COMPLETION_ROUTINE, SEND_RECV_FLAGS, SIO_GET_EXTENSION_FUNCTION_POINTER,
+    SO_ERROR, SO_PROTOCOL_INFO, SO_TYPE, SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT,
+    SOCK_STREAM, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR, SOL_SOCKET,
+    WSA_FLAG_OVERLAPPED, WSA_IO_PENDING, WSABUF, WSAEINPROGRESS, WSAEINVAL, WSAENETDOWN,
+    WSAGetLastError, WSAID_CONNECTEX, WSAIoctl, WSAPROTOCOL_INFOW, bind, getsockopt,
 };
 use windows_sys::Win32::Storage::FileSystem::SetFileCompletionNotificationModes;
 use windows_sys::Win32::System::IO::{
@@ -214,6 +216,35 @@ impl<'o> Operator<'o> {
                         | SyscallName::WSARecv
                         | SyscallName::send
                         | SyscallName::WSASend => entry.dwNumberOfBytesTransferred.into(),
+                        SyscallName::connect => {
+                            // ConnectEx reports success/failure only through
+                            // the socket error slot; SO_ERROR also resets it.
+                            let mut err = 0;
+                            let mut optlen = c_int::try_from(size_of_val(&err)).expect("overflow");
+                            if getsockopt(
+                                cqe.from_fd,
+                                SOL_SOCKET,
+                                SO_ERROR,
+                                std::ptr::from_mut(&mut err).cast(),
+                                &raw mut optlen,
+                            ) != 0
+                            {
+                                -c_longlong::from(WSAGetLastError())
+                            } else if err == 0 {
+                                // Update the socket context so regular Winsock
+                                // calls on the connected socket behave normally.
+                                _ = (*windows::setsockopt)(
+                                    cqe.from_fd,
+                                    SOL_SOCKET,
+                                    SO_UPDATE_CONNECT_CONTEXT,
+                                    std::ptr::null(),
+                                    0,
+                                );
+                                0
+                            } else {
+                                -c_longlong::from(err)
+                            }
+                        }
                         // `error!` expands to nothing without the `log` feature,
                         // leaving `other` unused in that configuration.
                         #[allow(unused_variables)]
@@ -593,4 +624,132 @@ impl<'o> Operator<'o> {
         }
         Ok(())
     }
+
+    pub(crate) fn connect(
+        &self,
+        user_data: u64,
+        fd: SOCKET,
+        address: *const SOCKADDR,
+        len: c_int,
+    ) -> std::io::Result<()> {
+        if !OVERLAPPED_SOCKETS.contains(&fd) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "socket does not support overlapped I/O",
+            ));
+        }
+        unsafe {
+            // ConnectEx is TCP-only; other protocols stay on the NIO path.
+            let mut sock_type = 0;
+            let mut optlen = c_int::try_from(size_of_val(&sock_type)).expect("overflow");
+            if getsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_TYPE,
+                std::ptr::from_mut(&mut sock_type).cast(),
+                &raw mut optlen,
+            ) != 0
+                || sock_type != SOCK_STREAM
+            {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "ConnectEx only supports TCP sockets",
+                ));
+            }
+        }
+        self.add_handle(fd as HANDLE)?;
+        // ConnectEx requires a bound socket. Bind the wildcard address unless
+        // the caller already bound one — in that case this call fails
+        // harmlessly and ConnectEx keeps using the existing bind.
+        unsafe {
+            let family = (*address).sa_family;
+            if AF_INET == family {
+                let addr = SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_addr: IN_ADDR::default(),
+                    ..SOCKADDR_IN::default()
+                };
+                _ = bind(
+                    fd,
+                    std::ptr::from_ref(&addr).cast(),
+                    c_int::try_from(size_of::<SOCKADDR_IN>()).expect("overflow"),
+                );
+            } else if AF_INET6 == family {
+                let addr = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_addr: IN6_ADDR::default(),
+                    ..SOCKADDR_IN6::default()
+                };
+                _ = bind(
+                    fd,
+                    std::ptr::from_ref(&addr).cast(),
+                    c_int::try_from(size_of::<SOCKADDR_IN6>()).expect("overflow"),
+                );
+            }
+        }
+        let Some(connectex) = connectex(fd) else {
+            return Err(Error::other("ConnectEx is not available"));
+        };
+        unsafe {
+            let overlapped = Self::new_overlapped(user_data, fd, SyscallName::connect);
+            if connectex(
+                fd,
+                address,
+                len,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::from_mut(overlapped).cast(),
+            ) == FALSE
+            {
+                let errno = WSAGetLastError();
+                if WSA_IO_PENDING != errno {
+                    Self::reclaim(std::ptr::from_mut(overlapped));
+                    return Err(Error::other(format!(
+                        "add connect operation failed with {errno}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+type ConnectExFn = unsafe extern "system" fn(
+    SOCKET,
+    *const SOCKADDR,
+    c_int,
+    *mut c_void,
+    u32,
+    *mut u32,
+    *mut OVERLAPPED,
+) -> i32;
+
+/// `ConnectEx` is a provider extension resolved once via
+/// `SIO_GET_EXTENSION_FUNCTION_POINTER`; the pointer is system-wide, so the
+/// first socket to ask caches it for everyone.
+fn connectex(fd: SOCKET) -> Option<ConnectExFn> {
+    static CONNECTEX: OnceCell<Option<ConnectExFn>> = OnceCell::new();
+    *CONNECTEX.get_or_init(|| unsafe {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut returned = 0u32;
+        if WSAIoctl(
+            fd,
+            SIO_GET_EXTENSION_FUNCTION_POINTER,
+            std::ptr::from_ref(&WSAID_CONNECTEX).cast(),
+            u32::try_from(size_of::<windows_sys::core::GUID>()).expect("overflow"),
+            std::ptr::from_mut(&mut ptr).cast(),
+            u32::try_from(size_of::<*mut c_void>()).expect("overflow"),
+            &raw mut returned,
+            std::ptr::null_mut(),
+            None,
+        ) == 0
+            && usize::try_from(returned).unwrap_or(0) >= size_of::<*mut c_void>()
+            && !ptr.is_null()
+        {
+            Some(std::mem::transmute::<*mut c_void, ConnectExFn>(ptr))
+        } else {
+            None
+        }
+    })
 }

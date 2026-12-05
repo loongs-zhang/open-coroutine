@@ -146,8 +146,9 @@ With `feature = "iocp"` the socket data plane is wired: `accept`/`WSAAccept`
 (`impl_iocp_read!`), `recv`/`send` (`impl_iocp_read!`/`impl_iocp_write!`),
 and `WSARecv`/`WSASend` (hand-written `Iocp*` impls — their success return is
 0 with the byte count written through `lpnumberofbytes*`, not the transferred
-count the macros return). `connect`, `select`, `WSAPoll`, file IO, etc. remain
-`Facade -> Nio -> Raw`. `socket`/`WSASocketW` create `WSA_FLAG_OVERLAPPED`
+count the macros return). `connect` uses `ConnectEx` (TCP sockets on the
+IOCP path; UDP and non-blocking sockets fall back to NIO). `select`,
+`WSAPoll`, file IO, etc. remain `Facade -> Nio -> Raw`. `socket`/`WSASocketW` create `WSA_FLAG_OVERLAPPED`
 sockets tracked in `net::operator::windows::OVERLAPPED_SOCKETS`; overlapped
 ops on untracked sockets are rejected so the caller falls back to NIO
 (BUGS.md B9).
@@ -190,7 +191,7 @@ Fixed on `bugfix20261201`/`iocp20261202` — see BUGS.md for status. Remaining:
   unimplemented (B2).
 - `connect` timeout maps `WSAETIMEDOUT` back to `WSAEINPROGRESS` — verified
   intentional (retryable in-progress semantics, same as unix `ETIMEDOUT` →
-  `EINPROGRESS`); `connect` itself stays on the NIO path.
+  `EINPROGRESS`); the IOCP path returns `WSAETIMEDOUT` like other IOCP ops.
 
 ### Return-value semantics must match the real syscall
 
@@ -240,8 +241,8 @@ on master:
 - Windows preemptive mode is flaky (arbitrary-point stack hijack vs
   non-reentrant stdio; fails on master CI) — BUGS.md B1.
 - IOCP backend covers the socket data plane (`accept`/`WSAAccept`/`recv`/
-  `send`/`WSARecv`/`WSASend`); `connect`, file IO, `select`/`WSAPoll` stay
-  NIO — BUGS.md B9.
+  `send`/`WSARecv`/`WSASend`/`connect` via `ConnectEx`); file IO,
+  `select`/`WSAPoll` stay NIO — BUGS.md B9.
 - `connect` maps `WSAETIMEDOUT` back to `WSAEINPROGRESS` on timeout —
   intentional, documented at `core/src/syscall/windows/connect.rs` (B7,
   wontfix).
