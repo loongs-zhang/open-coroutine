@@ -101,11 +101,14 @@ impl EventLoops {
     ) -> std::io::Result<Self> {
         let shared_stop = Arc::new((Mutex::new(AtomicUsize::new(0)), Condvar::new()));
         let mut loops = VecDeque::new();
+        // `cpu` is the affinity target, not a loop index: enumerated core IDs
+        // can be non-contiguous (container cpusets), so index into the list.
+        let cores = crate::common::constants::core_ids();
         for i in 0..event_loop_size {
             loops.push_back(
                 EventLoop::new(
                     format!("open-coroutine-event-loop-{i}"),
-                    i,
+                    cores[i % cores.len()].id,
                     stack_size,
                     min_size,
                     max_size,
