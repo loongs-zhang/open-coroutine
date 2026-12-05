@@ -113,6 +113,8 @@ pub enum SyscallName {
     recvfrom,
     read,
     pread,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pread64,
     readv,
     preadv,
     recvmsg,
@@ -136,6 +138,8 @@ pub enum SyscallName {
     sendto,
     write,
     pwrite,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pwrite64,
     writev,
     pwritev,
     sendmsg,

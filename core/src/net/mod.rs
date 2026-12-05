@@ -203,8 +203,7 @@ impl EventLoops {
     pub fn del_event(fd: c_int) -> std::io::Result<()> {
         if let Some(event_loop) = EventLoop::current() {
             event_loop.del_event(fd)?;
-        } else {
-            let instance = INSTANCE.get().expect("EventLoops not init !");
+        } else if let Some(instance) = INSTANCE.get() {
             for event_loop in &instance.loops {
                 event_loop.del_event(fd)?;
             }
@@ -217,8 +216,7 @@ impl EventLoops {
     pub fn del_read_event(fd: c_int) -> std::io::Result<()> {
         if let Some(event_loop) = EventLoop::current() {
             event_loop.del_read_event(fd)?;
-        } else {
-            let instance = INSTANCE.get().expect("EventLoops not init !");
+        } else if let Some(instance) = INSTANCE.get() {
             for event_loop in &instance.loops {
                 event_loop.del_read_event(fd)?;
             }
@@ -231,8 +229,7 @@ impl EventLoops {
     pub fn del_write_event(fd: c_int) -> std::io::Result<()> {
         if let Some(event_loop) = EventLoop::current() {
             event_loop.del_write_event(fd)?;
-        } else {
-            let instance = INSTANCE.get().expect("EventLoops not init !");
+        } else if let Some(instance) = INSTANCE.get() {
             for event_loop in &instance.loops {
                 event_loop.del_write_event(fd)?;
             }
@@ -290,6 +287,10 @@ impl_io_uring!(close(fd: c_int) -> c_int);
 impl_io_uring!(recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t);
 impl_io_uring!(read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t);
 impl_io_uring!(pread(fd: c_int, buf: *mut c_void, count: size_t, offset: off_t) -> ssize_t);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl_io_uring!(
+    pread64(fd: c_int, buf: *mut c_void, count: size_t, offset: libc::off64_t) -> ssize_t
+);
 impl_io_uring!(readv(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t);
 impl_io_uring!(preadv(fd: c_int, iov: *const iovec, iovcnt: c_int, offset: off_t) -> ssize_t);
 impl_io_uring!(recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t);
@@ -306,6 +307,10 @@ impl_io_uring!(
 );
 impl_io_uring!(write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t);
 impl_io_uring!(pwrite(fd: c_int, buf: *const c_void, count: size_t, offset: off_t) -> ssize_t);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl_io_uring!(
+    pwrite64(fd: c_int, buf: *const c_void, count: size_t, offset: libc::off64_t) -> ssize_t
+);
 impl_io_uring!(writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t);
 impl_io_uring!(pwritev(fd: c_int, iov: *const iovec, iovcnt: c_int, offset: off_t) -> ssize_t);
 impl_io_uring!(sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t);

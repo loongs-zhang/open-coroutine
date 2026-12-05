@@ -517,6 +517,29 @@ impl Operator<'_> {
         )
     }
 
+    pub(crate) fn pread64(
+        &self,
+        user_data: u64,
+        fd: c_int,
+        buf: *mut c_void,
+        count: size_t,
+        offset: libc::off64_t,
+    ) -> std::io::Result<()> {
+        support!(
+            self,
+            SUPPORT_READ,
+            Read,
+            Read::new(
+                Fd(fd),
+                buf.cast::<u8>(),
+                count.try_into().expect("count overflow")
+            )
+            .offset(u64::try_from(offset).expect("offset overflow"))
+            .build()
+            .user_data(user_data)
+        )
+    }
+
     pub(crate) fn readv(
         &self,
         user_data: u64,
@@ -664,6 +687,29 @@ impl Operator<'_> {
                 count.try_into().expect("count overflow")
             )
             .offset(offset.try_into().expect("offset overflow"))
+            .build()
+            .user_data(user_data)
+        )
+    }
+
+    pub(crate) fn pwrite64(
+        &self,
+        user_data: u64,
+        fd: c_int,
+        buf: *const c_void,
+        count: size_t,
+        offset: libc::off64_t,
+    ) -> std::io::Result<()> {
+        support!(
+            self,
+            SUPPORT_WRITE,
+            Write,
+            Write::new(
+                Fd(fd),
+                buf.cast::<u8>(),
+                count.try_into().expect("count overflow")
+            )
+            .offset(u64::try_from(offset).expect("offset overflow"))
             .build()
             .user_data(user_data)
         )

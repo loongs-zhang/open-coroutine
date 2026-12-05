@@ -5,6 +5,21 @@ use libc::{
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
 // check https://www.rustwiki.org.cn/en/reference/introduction.html for help information
+thread_local! {
+    /// Set while a hooked syscall is being dispatched on this thread.
+    ///
+    /// Hooked calls happen reentrantly: logging (`info!`/`error!`) writes to
+    /// stdout/stderr through the hooked `write`, and runtime internals call
+    /// `close` while another dispatch is in flight. Re-entering the dispatch
+    /// for such calls corrupts the in-flight syscall's coroutine state
+    /// (the facade exit resets it to `Running` ahead of the io_uring
+    /// suspend transition, after which the completion can never resume the
+    /// coroutine) and collides on the shared wait-table token. A nested call
+    /// therefore goes straight to the real entry point: it is always
+    /// semantically correct, just synchronous.
+    static IN_SYSCALL_DISPATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[allow(unused_macros)]
 macro_rules! impl_hook {
     ( $field_name: ident, $syscall: ident($($arg: ident : $arg_type: ty),* $(,)?) -> $result: ty ) => {
@@ -30,13 +45,19 @@ macro_rules! impl_hook {
                 std::mem::transmute(ptr)
             });
             let fn_ptr = once_cell::sync::Lazy::force(&$field_name);
-            if $crate::hook()
+            if IN_SYSCALL_DISPATCH.with(|flag| flag.replace(true)) {
+                return (fn_ptr)($($arg),*);
+            }
+            let r = if $crate::hook()
                 || open_coroutine_core::scheduler::SchedulableCoroutine::current().is_some()
                 || cfg!(feature = "ci")
             {
-                return open_coroutine_core::syscall::$syscall($($arg, )*);
-            }
-            (fn_ptr)($($arg),*)
+                open_coroutine_core::syscall::$syscall($($arg, )*)
+            } else {
+                (fn_ptr)($($arg),*)
+            };
+            IN_SYSCALL_DISPATCH.with(|flag| flag.set(false));
+            r
         }
     }
 }
@@ -92,6 +113,10 @@ impl_hook!(
     accept4(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t, flg: c_int) -> c_int
 );
 impl_hook!(SHUTDOWN, shutdown(fd: c_int, how: c_int) -> c_int);
+// `close` is hooked so the io_uring `IORING_OP_CLOSE` chain and the NIO
+// `del_event` cleanup actually run; `EventLoops::close` reports `Err` before
+// init so pre-init closes fall through to the raw syscall.
+impl_hook!(CLOSE, close(fd: c_int) -> c_int);
 impl_hook!(
     RECV,
     recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t
@@ -114,6 +139,15 @@ impl_hook!(
 impl_hook!(
     PREAD,
     pread(fd: c_int, buf: *mut c_void, count: size_t, offset: off_t) -> ssize_t
+);
+// Rust std calls `pread64`/`pwrite64` (not `pread`/`pwrite`) for
+// `FileExt::read_at`/`write_at` on Linux — verified via `nm -D` on the test
+// binaries. They get their own dispatch because `off64_t` stays 64-bit even
+// on 32-bit targets where `off_t` is 32-bit.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl_hook!(
+    PREAD64,
+    pread64(fd: c_int, buf: *mut c_void, count: size_t, offset: libc::off64_t) -> ssize_t
 );
 impl_hook!(
     READV,
@@ -149,6 +183,11 @@ impl_hook!(
 impl_hook!(
     PWRITE,
     pwrite(fd: c_int, buf: *const c_void, count: size_t, offset: off_t) -> ssize_t
+);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl_hook!(
+    PWRITE64,
+    pwrite64(fd: c_int, buf: *const c_void, count: size_t, offset: libc::off64_t) -> ssize_t
 );
 impl_hook!(
     WRITEV,
