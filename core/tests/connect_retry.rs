@@ -5,6 +5,10 @@
 //! Unix (needs a blackhole route, e.g. iptables DROP + low tcp_syn_retries):
 //! `cargo test -p open-coroutine-core --features ci --test connect_retry -- --ignored --nocapture`
 
+// `syscall::connect` only exists with the `syscall` feature; CI's
+// `--no-default-features --features iocp,ci` row compiles this file too.
+#![cfg(feature = "syscall")]
+
 #[cfg(unix)]
 mod unix_probe {
     use open_coroutine_core::config::Config;

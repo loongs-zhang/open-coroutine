@@ -182,40 +182,6 @@ fn main() {
         "use open-coroutine-hook's default-features:{} and features:{:?}",
         dependency.uses_default_features, features
     );
-    let status = cmd
-        .arg("--features")
-        .arg(features.join(","))
-        .arg("--manifest-path")
-        .arg(hook_toml)
-        .arg("--target-dir")
-        .arg(out_dir.clone())
-        .status()
-        .expect("failed to build dylib");
-    if !status.success() {
-        panic!("failed to build dylib, status: {status}");
-    }
-    // correct dylib path
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    let nested_profile = out_dir.join(&target).join(profile);
-    // Cargo >= 1.100 uses the new build-dir layout: cdylib final artifacts are
-    // uplifted to the profile root and per-unit artifacts live under
-    // `build/<pkg>/<hash>/out`, while older cargos keep everything in `deps/`.
-    let mut search_dirs = vec![nested_profile.clone(), nested_profile.join("deps")];
-    let hook_units = nested_profile.join("build").join("open-coroutine-hook");
-    if let Ok(entries) = read_dir(&hook_units) {
-        for entry in entries.flatten() {
-            let unit_out = entry.path().join("out");
-            if unit_out.is_dir() {
-                search_dirs.push(unit_out);
-            }
-        }
-    }
-    search_dirs.sort();
-    search_dirs.dedup();
     // The main target profile dir is the parent of the `build` dir that
     // contains this build script's OUT_DIR, in both old and new layouts.
     let profile_dir = out_dir
@@ -227,44 +193,109 @@ fn main() {
     // `deps` holds executables in the old layout; the profile root holds
     // uplifted executables in the new layout. Copy into both.
     let deps = profile_dir.join("deps");
+    // The staged dylib in `deps` is shared by every feature-set build of this
+    // package: another configuration can overwrite it after this unit's build
+    // script last ran, and cargo would not know to rerun. Watching it makes
+    // any foreign overwrite dirty this unit so the correct artifact is
+    // staged again. Our own restamped copy lands before this unit's
+    // fingerprint is written, so it does not self-dirty.
+    let staged_dylib = if cfg!(windows) {
+        Some("open_coroutine_hook.dll")
+    } else if cfg!(target_os = "linux") {
+        Some("libopen_coroutine_hook.so")
+    } else if cfg!(target_os = "macos") {
+        Some("libopen_coroutine_hook.dylib")
+    } else {
+        None
+    };
+    if let Some(name) = staged_dylib {
+        println!("cargo:rerun-if-changed={}", deps.join(name).display());
+    }
+    let output = cmd
+        .arg("--message-format=json")
+        .arg("--features")
+        .arg(features.join(","))
+        .arg("--manifest-path")
+        .arg(hook_toml)
+        .arg("--target-dir")
+        .arg(out_dir.clone())
+        .output()
+        .expect("failed to build dylib");
+    if !output.status.success() {
+        panic!("failed to build dylib, status: {}", output.status);
+    }
+    // The nested target dir accumulates per-unit artifacts from every
+    // feature-set build ever run into it, so globbing
+    // `build/open-coroutine-hook/*/out` can copy a stale DLL left behind by a
+    // previous configuration. `--message-format=json` reports the exact
+    // artifacts of this build instead.
+    let mut artifacts = Vec::new();
+    for line in output.stdout.split(|&b| b == b'\n') {
+        let Ok(message) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if message["reason"] != "compiler-artifact" {
+            continue;
+        }
+        let target = &message["target"];
+        let is_cdylib = target["crate_types"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "cdylib"));
+        if target["name"] != "open_coroutine_hook" || !is_cdylib {
+            continue;
+        }
+        artifacts.extend(
+            message["filenames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str().map(PathBuf::from)),
+        );
+    }
+    // `deps` holds executables in the old layout; the profile root holds
+    // uplifted executables in the new layout. Copy into both.
     let dest_dirs = [profile_dir, deps];
     for dest in &dest_dirs {
         std::fs::create_dir_all(dest).expect("can not create deps dir");
     }
     let mut found = false;
-    for dir in &search_dirs {
-        let Ok(entries) = read_dir(dir) else {
+    for from in &artifacts {
+        let Some(file_name) = from.file_name().map(|n| n.to_string_lossy().to_string()) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            if !file_name.contains("open_coroutine_hook") {
-                continue;
-            }
-            let canonical = if cfg!(target_os = "linux") && file_name.ends_with(".so") {
-                "libopen_coroutine_hook.so"
-            } else if cfg!(target_os = "macos") && file_name.ends_with(".dylib") {
-                "libopen_coroutine_hook.dylib"
-            } else if cfg!(windows) && file_name.ends_with(".dll") {
-                "open_coroutine_hook.dll"
-            } else if cfg!(windows) && file_name.ends_with(".lib") {
-                // covers `open_coroutine_hook.dll.lib` and `open_coroutine_hook.lib`
-                "open_coroutine_hook.lib"
-            } else {
-                continue;
-            };
-            let from = dir.join(&file_name);
-            found = true;
-            for dest in &dest_dirs {
-                let to = dest.join(canonical);
-                copy(from.clone(), to.clone())
-                    .unwrap_or_else(|e| panic!("copy {from:?} to {to:?} failed: {e}"));
-                info!("copy {from:?} to {to:?} success!");
-            }
+        let canonical = if cfg!(target_os = "linux") && file_name.ends_with(".so") {
+            "libopen_coroutine_hook.so"
+        } else if cfg!(target_os = "macos") && file_name.ends_with(".dylib") {
+            "libopen_coroutine_hook.dylib"
+        } else if cfg!(windows) && file_name.ends_with(".dll") {
+            "open_coroutine_hook.dll"
+        } else if cfg!(windows) && file_name.ends_with(".lib") {
+            // covers `open_coroutine_hook.dll.lib` and `open_coroutine_hook.lib`
+            "open_coroutine_hook.lib"
+        } else {
+            continue;
+        };
+        found = true;
+        for dest in &dest_dirs {
+            let to = dest.join(canonical);
+            copy(from.clone(), to.clone())
+                .unwrap_or_else(|e| panic!("copy {from:?} to {to:?} failed: {e}"));
+            // `fs::copy` preserves the source mtime, but cargo's
+            // `rerun-if-changed` dirty check compares the staged file's
+            // mtime against this unit's fingerprint. A foreign feature-set
+            // build overwriting the shared `deps` copy would otherwise stage
+            // a DLL whose mtime predates this fingerprint and go unnoticed.
+            // Restamp to copy time so the overwrite always reads as newer.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&to)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+                .unwrap_or_else(|e| panic!("restamp {to:?} failed: {e}"));
+            info!("copy {from:?} to {to:?} success!");
         }
     }
     if !found {
-        panic!("open_coroutine_hook artifact not found in {search_dirs:?}");
+        panic!("open_coroutine_hook artifact not found in {artifacts:?}");
     }
     // link dylib
     for dest in &dest_dirs {
