@@ -107,7 +107,6 @@ impl_hook!(
         addrlen: *mut socklen_t,
     ) -> ssize_t
 );
-#[cfg(not(all(target_os = "linux", feature = "io_uring")))]
 impl_hook!(
     READ,
     read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t
