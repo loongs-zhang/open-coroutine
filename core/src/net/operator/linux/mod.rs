@@ -484,6 +484,11 @@ impl Operator<'_> {
                 buf.cast::<u8>(),
                 count.try_into().expect("count overflow")
             )
+            // offset -1 = use and advance the file position, matching read(2);
+            // the crate default of 0 would read at absolute offset 0 (pread
+            // semantics) and corrupt sequential file IO. Sockets/pipes ignore
+            // the offset entirely.
+            .offset(u64::MAX)
             .build()
             .user_data(user_data)
         )
@@ -524,6 +529,8 @@ impl Operator<'_> {
             SUPPORT_READV,
             Readv,
             Readv::new(Fd(fd), iov, iovcnt.try_into().expect("iovcnt overflow"))
+                // see `read`: -1 keeps current-position semantics on files
+                .offset(u64::MAX)
                 .build()
                 .user_data(user_data)
         )
@@ -632,6 +639,8 @@ impl Operator<'_> {
                 buf.cast::<u8>(),
                 count.try_into().expect("count overflow")
             )
+            // see `read`: -1 keeps current-position semantics on files
+            .offset(u64::MAX)
             .build()
             .user_data(user_data)
         )
@@ -672,6 +681,8 @@ impl Operator<'_> {
             SUPPORT_WRITEV,
             Writev,
             Writev::new(Fd(fd), iov, iovcnt.try_into().expect("iovcnt overflow"))
+                // see `read`: -1 keeps current-position semantics on files
+                .offset(u64::MAX)
                 .build()
                 .user_data(user_data)
         )
