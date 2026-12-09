@@ -897,6 +897,7 @@ macro_rules! impl_raw {
 syscall_mod!(
     Sleep;
     WSAAccept;
+    closesocket;
     WSARecv;
     WSASend;
     WSASocketW;
@@ -912,6 +913,8 @@ syscall_mod!(
     connect;
     select;
     CreateFileW;
+    ReadFile;
+    WriteFile;
     SetFilePointerEx;
     WaitOnAddress
 );
