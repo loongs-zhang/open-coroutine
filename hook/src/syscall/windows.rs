@@ -43,9 +43,14 @@ macro_rules! impl_hook {
                     open_coroutine_core::common::constants::SyscallName::$syscall
                 )
             });
-            if $crate::hook()
-                || open_coroutine_core::scheduler::SchedulableCoroutine::current().is_some()
-                || cfg!(feature = "ci")
+            // Framework code under a re-entrancy guard must reach the real
+            // syscall: a log record performs I/O whose symbols may themselves
+            // be interposed (e.g. WriteFile), and re-entering the coroutine
+            // dispatch there would emit another log record and recurse.
+            if !open_coroutine_core::common::reentrancy::is_guarded()
+                && ($crate::hook()
+                    || open_coroutine_core::scheduler::SchedulableCoroutine::current().is_some()
+                    || cfg!(feature = "ci"))
             {
                 return open_coroutine_core::syscall::$syscall($($arg),*);
             }

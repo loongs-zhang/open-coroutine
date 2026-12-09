@@ -23,7 +23,6 @@ use windows_sys::Win32::Networking::WinSock::{
 use windows_sys::Win32::Storage::FileSystem::{FILE_CURRENT, SetFileCompletionNotificationModes};
 use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED, OVERLAPPED_ENTRY,
-    PostQueuedCompletionStatus,
 };
 use windows_sys::Win32::System::WindowsProgramming::FILE_SKIP_SET_EVENT_ON_HANDLE;
 use windows_sys::core::{PCSTR, PSTR};
@@ -849,21 +848,12 @@ impl<'o> Operator<'o> {
                     Self::reclaim(std::ptr::from_mut(overlapped));
                     return Err(Error::from_raw_os_error(errno.cast_signed()));
                 }
-            } else {
-                // Synchronous completion posts no IOCP packet; queue one
-                // ourselves so the waiter observes the same completion path.
-                overlapped.base.Internal = 0;
-                if PostQueuedCompletionStatus(
-                    self.iocp,
-                    overlapped.transferred,
-                    self.cpu,
-                    std::ptr::from_ref(&overlapped.base),
-                ) == 0
-                {
-                    Self::reclaim(std::ptr::from_mut(overlapped));
-                    return Err(Error::last_os_error());
-                }
             }
+            // A synchronous completion (`ret != 0`) still queues an IOCP
+            // packet because the handle is port-associated and was not opened
+            // with FILE_SKIP_COMPLETION_PORT_ON_SUCCESS; queueing one
+            // ourselves would deliver the same `Overlapped` twice and
+            // double-free it on dequeue.
         }
         Ok(())
     }

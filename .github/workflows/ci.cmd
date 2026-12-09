@@ -41,6 +41,12 @@ exit /b 0
 set "PKG=%~1"
 set "FEAT=%~2"
 set "REL=%~3"
+rem The matching profile's deps must precede the others on PATH: debug and
+rem release stage open_coroutine_hook.dll under the same filename, and a
+rem mismatched-profile DLL can deadlock the test binary.
+set "PROFILE=debug"
+if /i "%REL%"=="--release" set "PROFILE=release"
+set "PATH=%CARGO_TARGET_DIR%\%TARGET%\%PROFILE%\deps;%PATH%"
 cd /d "%ROOT%\%PKG%"
 echo ===== %PKG% %FEAT% %REL% ===== >> "%LOG%"
 cargo test --target %TARGET% %FEAT% %REL% >> "%LOG%" 2>&1
