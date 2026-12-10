@@ -30,9 +30,14 @@ macro_rules! impl_hook {
                 std::mem::transmute(ptr)
             });
             let fn_ptr = once_cell::sync::Lazy::force(&$field_name);
-            if $crate::hook()
-                || open_coroutine_core::scheduler::SchedulableCoroutine::current().is_some()
-                || cfg!(feature = "ci")
+            // Framework code under a re-entrancy guard must reach the real
+            // syscall: a log record performs I/O whose symbols may themselves
+            // be interposed, and re-entering the coroutine dispatch there
+            // would emit another log record and recurse.
+            if !open_coroutine_core::common::reentrancy::is_guarded()
+                && ($crate::hook()
+                    || open_coroutine_core::scheduler::SchedulableCoroutine::current().is_some()
+                    || cfg!(feature = "ci"))
             {
                 return open_coroutine_core::syscall::$syscall($($arg, )*);
             }
@@ -92,6 +97,10 @@ impl_hook!(
     accept4(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t, flg: c_int) -> c_int
 );
 impl_hook!(SHUTDOWN, shutdown(fd: c_int, how: c_int) -> c_int);
+// `close` is hooked so the io_uring `IORING_OP_CLOSE` chain and the NIO
+// `del_event` cleanup actually run; `EventLoops::close` reports `Err` before
+// init so pre-init closes fall through to the raw syscall.
+impl_hook!(CLOSE, close(fd: c_int) -> c_int);
 impl_hook!(
     RECV,
     recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t
