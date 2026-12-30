@@ -55,7 +55,19 @@ impl<Param, Yield> Suspender<'_, Param, Yield> {
     }
 
     /// Cancel the execution of the coroutine.
+    ///
+    /// Yields `mem::zeroed()` as the suspend value, which is only valid
+    /// for `Yield = ()`; coroutines with other `Yield` types should use
+    /// [`Suspender::cancel_with`] with a real value.
     pub fn cancel(&self) -> ! {
+        self.cancel_with(unsafe { std::mem::zeroed() })
+    }
+
+    /// Cancel the execution of the coroutine, yielding `value`.
+    ///
+    /// The value is discarded by `raw_resume`, which reports
+    /// `CoroutineState::Canceled` instead.
+    pub fn cancel_with(&self, value: Yield) -> ! {
         CANCEL.with(|s| unsafe {
             s.as_ptr()
                 .as_mut()
@@ -67,7 +79,7 @@ impl<Param, Yield> Suspender<'_, Param, Yield> {
                 })
                 .push_front(true);
         });
-        _ = self.suspend_with(unsafe { std::mem::zeroed() });
+        _ = self.suspend_with(value);
         unreachable!()
     }
 
@@ -115,9 +127,8 @@ pub(crate) extern "C" fn on_cancel(
     use crate::signal::{Signal, unblock_signal};
     //删除对SIGVTALRM信号的屏蔽，使信号处理函数即使在处理中，也可以再次进入信号处理函数
     unblock_signal(Signal::Cancel).expect("Failed to remove SIGVTALRM signal mask!");
-    if let Some(suspender) = Suspender::<(), ()>::current() {
-        suspender.cancel();
-    }
+    // Type-erased: works for coroutines of any Param/Yield/Return.
+    crate::coroutine::erased::cancel_current();
 }
 
 #[cfg(feature = "korosensei")]

@@ -1,5 +1,6 @@
-use crate::common::constants::CoroutineState;
+use crate::common::constants::{CoroutineState, SyscallName, SyscallState};
 use crate::coroutine::StackInfo;
+use crate::coroutine::erased;
 use crate::coroutine::listener::Listener;
 use crate::coroutine::local::CoroutineLocal;
 use crate::coroutine::suspender::Suspender;
@@ -14,6 +15,7 @@ use std::fmt::Debug;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Error;
 use std::marker::PhantomData;
+use std::sync::atomic::AtomicU64;
 
 cfg_if::cfg_if! {
     if #[cfg(windows)] {
@@ -27,6 +29,11 @@ cfg_if::cfg_if! {
 pub struct Coroutine<'c, Param, Yield, Return> {
     pub(crate) id: u64,
     pub(crate) name: String,
+    /// Payload-free mirror of `state` for the type-erased
+    /// [`crate::coroutine::erased::CurrentCo`] probe: `[HEAD, MID, AUX]`,
+    /// kept at a fixed offset because every preceding field is
+    /// non-generic. Written by `change_state` and the defer updates.
+    pub(crate) erased: [AtomicU64; 3],
     inner: corosensei::Coroutine<Param, Yield, Result<Return, &'static str>, DefaultStack>,
     /// Same role as `corosensei::ScopedCoroutine`'s `'a` marker: the
     /// coroutine body may borrow `'c` data, so the coroutine must not be
@@ -38,6 +45,15 @@ pub struct Coroutine<'c, Param, Yield, Return> {
     pub(crate) listeners: VecDeque<&'c dyn Listener<Yield, Return>>,
     pub(crate) local: CoroutineLocal<'c>,
     pub(crate) priority: Option<c_longlong>,
+    /// Value used by runtime-injected yields (preempt / cancel / syscall
+    /// wait). Holds the most recent real `suspend_with` value; seeded by
+    /// [`Coroutine::set_defer_yield`] or the `Yield = ()` arm in
+    /// `resume_with`. While `None` the coroutine is invisible to
+    /// injection: hooked syscalls degrade to synchronous execution.
+    pub(crate) defer_yield: Cell<Option<Yield>>,
+    /// Set by an injected cancel; consumed by `raw_resume` at the next
+    /// yield point and reported as `CoroutineState::Canceled`.
+    pub(crate) defer_cancel: Cell<bool>,
 }
 
 impl<'c, Param, Yield, Return> Coroutine<'c, Param, Yield, Return> {
@@ -89,15 +105,9 @@ impl<'c, Param, Yield, Return> Coroutine<'c, Param, Yield, Return> {
                             compile_error!("Unsupported platform");
                         }
                     }
-                    if let Some(co) = Self::current() {
-                        let stack_ptr_in_bounds = co.stack_ptr_in_bounds(sp);
-                        let regs = co.inner.trap_handler().setup_trap_handler(move || {
-                            Err(if stack_ptr_in_bounds {
-                                "invalid memory reference"
-                            } else {
-                                "stack overflow"
-                            })
-                        });
+                    let running = erased::current_co();
+                    if running.id != 0 {
+                        let regs = running.trap_regs(sp);
                         cfg_if::cfg_if! {
                             if #[cfg(all(
                                     any(target_os = "linux", target_os = "android"),
@@ -211,7 +221,8 @@ impl<'c, Param, Yield, Return> Coroutine<'c, Param, Yield, Return> {
                     _ => return 0, // EXCEPTION_CONTINUE_SEARCH
                 }
 
-                if let Some(co) = Self::current() {
+                let running = erased::current_co();
+                if running.id != 0 {
                     cfg_if::cfg_if! {
                         if #[cfg(target_arch = "x86_64")] {
                             let sp = (*(*exception_info).ContextRecord).Rsp;
@@ -222,15 +233,7 @@ impl<'c, Param, Yield, Return> Coroutine<'c, Param, Yield, Return> {
                         }
                     }
 
-                    let stack_ptr_in_bounds = co.stack_ptr_in_bounds(sp);
-                    let regs = co.inner.trap_handler().setup_trap_handler(move || {
-                        Err(if stack_ptr_in_bounds {
-                            "invalid memory reference"
-                        } else {
-                            "stack overflow"
-                        })
-                    });
-
+                    let regs = running.trap_regs(sp);
                     cfg_if::cfg_if! {
                         if #[cfg(target_arch = "x86_64")] {
                             let TrapHandlerRegs { rip, rsp, rbp, rdi, rsi } = regs;
@@ -330,16 +333,6 @@ impl<'c, Param, Yield, Return> Coroutine<'c, Param, Yield, Return> {
         }
     }
 
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn stack_infos_mut(&self) -> &mut VecDeque<StackInfo> {
-        unsafe {
-            self.stack_infos
-                .get()
-                .as_mut()
-                .expect("StackInfo not init !")
-        }
-    }
-
     /// Grows the call stack if necessary.
     ///
     /// This function is intended to be called at manually instrumented points in a program where
@@ -357,8 +350,24 @@ impl<'c, Param, Yield, Return> Coroutine<'c, Param, Yield, Return> {
         stack_size: usize,
         callback: F,
     ) -> std::io::Result<R> {
-        if let Some(co) = Self::current() {
-            let remaining_stack = unsafe { co.remaining_stack() };
+        let running = erased::current_co();
+        if running.id != 0 {
+            let infos = running.stack_infos_ptr();
+            if infos.is_null() {
+                // A published handle always has stack infos; treat a null
+                // pointer as "cannot measure" and grow unconditionally.
+                return DefaultStack::new(stack_size).map(|stack| {
+                    corosensei::on_stack(stack, callback)
+                });
+            }
+            // SAFETY: the handle is published for the coroutine running on
+            // this thread; `stack_infos` follows the `UnsafeCell` contract —
+            // no other `&mut` is alive while this resume span runs.
+            let infos = unsafe { &*infos };
+            let remaining_stack = crate::coroutine::remaining_stack_in(
+                infos,
+                psm::stack_pointer() as usize,
+            );
             if remaining_stack >= red_zone {
                 return Ok(callback());
             }
@@ -373,9 +382,11 @@ impl<'c, Param, Yield, Return> Coroutine<'c, Param, Yield, Return> {
                         _ = self.stack_infos.pop_back();
                     }
                 }
-                co.stack_infos_mut().push_back(StackInfo::from(&stack));
+                // SAFETY: see above; the `&mut` is confined to this span.
+                let infos_mut = unsafe { &mut *running.stack_infos_ptr() };
+                infos_mut.push_back(StackInfo::from(&stack));
                 let guard = OnStackGuard {
-                    stack_infos: co.stack_infos_mut(),
+                    stack_infos: infos_mut,
                 };
                 let r = corosensei::on_stack(stack, callback);
                 drop(guard);
@@ -473,6 +484,7 @@ where
         let co = Coroutine {
             id,
             name,
+            erased: [const { AtomicU64::new(0) }; 3],
             inner,
             stack_infos,
             state: Cell::new(CoroutineState::Ready),
@@ -480,7 +492,15 @@ where
             local: CoroutineLocal::default(),
             priority,
             marker: PhantomData,
+            defer_yield: Cell::new(None),
+            defer_cancel: Cell::new(false),
         };
+        erased::encode_state(
+            &CoroutineState::<Yield, Return>::Ready,
+            &co.erased[erased::ERASED_HEAD],
+            &co.erased[erased::ERASED_MID],
+            &co.erased[erased::ERASED_AUX],
+        );
         Ok(co)
     }
 
@@ -491,14 +511,20 @@ where
         Self::setup_trap_handler();
         match self.inner.resume(arg) {
             CoroutineResult::Yield(y) => {
+                // Every real yield refreshes the defer slot, so injected
+                // yields (preempt / cancel / syscall wait) always have a
+                // legal `Yield` value to reuse.
+                self.defer_yield.set(Some(y));
+                self.sync_defer_flag();
                 let current = self.state();
                 match current {
                     CoroutineState::Running => {
-                        if Suspender::<Yield, Param>::is_cancel() {
+                        let tls_cancel = Suspender::<Param, Yield>::is_cancel();
+                        if self.defer_cancel.replace(false) || tls_cancel {
                             self.cancel()?;
                             return Ok(CoroutineState::Canceled);
                         }
-                        let timestamp = Suspender::<Yield, Param>::timestamp();
+                        let timestamp = Suspender::<Param, Yield>::timestamp();
                         self.suspend(y, timestamp)?;
                         Ok(CoroutineState::Suspend(y, timestamp))
                     }
@@ -522,6 +548,208 @@ where
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type-erased vtable functions.
+//
+// Each function is generated in the coroutine's own monomorphization and
+// is only ever invoked through the [`erased::CurrentCo`] handle published
+// by that same coroutine's `resume_with`, so casting `co` back to
+// `Coroutine<Param, Yield, Return>` is sound by construction.
+// ---------------------------------------------------------------------------
+
+/// Erased [`Coroutine::name`].
+///
+/// # Safety
+/// `co` must be the `Coroutine<Param, Yield, Return>` the handle was
+/// published for, alive for the duration of the resume span.
+pub(crate) unsafe fn name_erased<Param, Yield, Return>(co: *const std::ffi::c_void) -> &'static str
+where
+    Yield: Debug + Copy + Eq,
+    Return: Debug + Copy + Eq,
+{
+    // SAFETY: forwarded from the caller; see the module comment above.
+    let co = unsafe { &*co.cast::<Coroutine<'_, Param, Yield, Return>>() };
+    let name: &str = co.name();
+    // The coroutine outlives the published handle's resume span, so the
+    // name reference is valid for every use the handle allows.
+    unsafe { std::mem::transmute::<&str, &'static str>(name) }
+}
+
+/// Erased [`Coroutine::syscall`]: transitions to `Syscall(name, state)`
+/// using the coroutine's defer yield value.
+///
+/// Returns `false` when no defer value is available — in debug builds
+/// this is a contract violation and panics; in release the caller must
+/// take the synchronous fallback path.
+///
+/// # Safety
+/// see [`name_erased`].
+pub(crate) unsafe fn syscall_erased<Param, Yield, Return>(
+    co: *const std::ffi::c_void,
+    name: SyscallName,
+    state: SyscallState,
+) -> bool
+where
+    Yield: Debug + Copy + Eq,
+    Return: Debug + Copy + Eq,
+{
+    // SAFETY: forwarded from the caller; see the module comment above.
+    let co = unsafe { &*co.cast::<Coroutine<'_, Param, Yield, Return>>() };
+    let Some(y) = co.defer_yield.get() else {
+        debug_assert!(
+            false,
+            "coroutine {} entered syscall dispatch without a defer yield value",
+            co.name()
+        );
+        return false;
+    };
+    co.syscall(y, name, state).is_ok()
+}
+
+/// Erased [`Coroutine::running`].
+///
+/// # Safety
+/// see [`name_erased`].
+pub(crate) unsafe fn running_erased<Param, Yield, Return>(co: *const std::ffi::c_void) -> bool
+where
+    Yield: Debug + Copy + Eq,
+    Return: Debug + Copy + Eq,
+{
+    // SAFETY: forwarded from the caller; see the module comment above.
+    let co = unsafe { &*co.cast::<Coroutine<'_, Param, Yield, Return>>() };
+    co.running().is_ok()
+}
+
+/// Erased access to [`Coroutine::local`].
+///
+/// # Safety
+/// see [`name_erased`].
+pub(crate) unsafe fn local_erased<Param, Yield, Return>(
+    co: *const std::ffi::c_void,
+) -> *const CoroutineLocal<'static> {
+    // SAFETY: forwarded from the caller; see the module comment above.
+    let co = unsafe { &*co.cast::<Coroutine<'_, Param, Yield, Return>>() };
+    // `CoroutineLocal<'c>` is layout-identical for every `'c`; all
+    // OC-internal keys are `&'static str`, so the laundered lifetime is
+    // sound for the uses the erased boundary allows.
+    std::ptr::from_ref(&co.local).cast::<CoroutineLocal<'static>>()
+}
+
+/// Erased access to the coroutine's `stack_infos` cell contents.
+///
+/// # Safety
+/// see [`name_erased`].
+pub(crate) unsafe fn stack_infos_erased<Param, Yield, Return>(
+    co: *const std::ffi::c_void,
+) -> *mut VecDeque<StackInfo> {
+    // SAFETY: forwarded from the caller; see the module comment above.
+    let co = unsafe { &*co.cast::<Coroutine<'_, Param, Yield, Return>>() };
+    co.stack_infos.get()
+}
+
+/// Erased trap-handler setup: bounds check + `TrapHandlerRegs`.
+///
+/// # Safety
+/// see [`name_erased`]; `sp` must be the faulting stack pointer.
+pub(crate) unsafe fn trap_erased<Param, Yield, Return>(
+    co: *const std::ffi::c_void,
+    sp: u64,
+) -> TrapHandlerRegs {
+    // SAFETY: forwarded from the caller; see the module comment above.
+    let co = unsafe { &*co.cast::<Coroutine<'_, Param, Yield, Return>>() };
+    let stack_ptr_in_bounds = co.stack_ptr_in_bounds(sp);
+    // SAFETY: forwarded from the caller; see the module comment above.
+    unsafe {
+        co.inner.trap_handler().setup_trap_handler(move || {
+            Err(if stack_ptr_in_bounds {
+                "invalid memory reference"
+            } else {
+                "stack overflow"
+            })
+        })
+    }
+}
+
+/// Erased suspender yield with the coroutine's defer value.
+///
+/// The suspend diverges through the coroutine switch; when the coroutine
+/// is resumed, the resume argument is discarded — injected yields have
+/// no typed `Param` channel. Callers must have checked `has_defer`.
+///
+/// # Safety
+/// see [`name_erased`].
+pub(crate) unsafe fn suspend_erased<Param, Yield, Return>(co: *const std::ffi::c_void) -> bool
+where
+    Yield: Debug + Copy + Eq,
+    Return: Debug + Copy + Eq,
+{
+    // SAFETY: forwarded from the caller; see the module comment above.
+    let co = unsafe { &*co.cast::<Coroutine<'_, Param, Yield, Return>>() };
+    let Some(y) = co.defer_yield.get() else {
+        debug_assert!(
+            false,
+            "suspend on coroutine {} without a defer yield value",
+            co.name()
+        );
+        return false;
+    };
+    if let Some(suspender) = Suspender::<Param, Yield>::current() {
+        let _ = suspender.suspend_with(y);
+        return true;
+    }
+    false
+}
+
+/// Erased suspender yield with a resume timestamp, defer value required.
+///
+/// # Safety
+/// see [`name_erased`].
+pub(crate) unsafe fn suspend_until_erased<Param, Yield, Return>(
+    co: *const std::ffi::c_void,
+    timestamp: u64,
+) -> bool
+where
+    Yield: Debug + Copy + Eq,
+    Return: Debug + Copy + Eq,
+{
+    // SAFETY: forwarded from the caller; see the module comment above.
+    let co = unsafe { &*co.cast::<Coroutine<'_, Param, Yield, Return>>() };
+    let Some(y) = co.defer_yield.get() else {
+        debug_assert!(
+            false,
+            "suspend_until on coroutine {} without a defer yield value",
+            co.name()
+        );
+        return false;
+    };
+    if let Some(suspender) = Suspender::<Param, Yield>::current() {
+        let _ = suspender.until_with(y, timestamp);
+        return true;
+    }
+    false
+}
+
+/// Erased cancel: records the request and suspends immediately when a
+/// defer value is available; otherwise the coroutine is cancelled at its
+/// next yield point.
+///
+/// # Safety
+/// see [`name_erased`].
+pub(crate) unsafe fn cancel_erased<Param, Yield, Return>(co: *const std::ffi::c_void)
+where
+    Yield: Debug + Copy + Eq,
+    Return: Debug + Copy + Eq,
+{
+    // SAFETY: forwarded from the caller; see the module comment above.
+    let co = unsafe { &*co.cast::<Coroutine<'_, Param, Yield, Return>>() };
+    co.defer_cancel.set(true);
+    if let (Some(y), Some(suspender)) =
+        (co.defer_yield.get(), Suspender::<Param, Yield>::current())
+    {
+        let _ = suspender.suspend_with(y);
     }
 }
 

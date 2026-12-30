@@ -2,7 +2,8 @@ use crate::common::constants::CoroutineState;
 use crate::common::ordered_work_steal::Ordered;
 use crate::coroutine::listener::Listener;
 use crate::coroutine::local::CoroutineLocal;
-use crate::{impl_current_for, impl_display_by_debug, impl_for_named};
+use crate::{impl_display_by_debug, impl_for_named};
+use std::any::type_name;
 use std::collections::VecDeque;
 use std::ffi::c_longlong;
 use std::fmt::{Debug, Formatter};
@@ -21,6 +22,10 @@ pub mod listener;
 pub use korosensei::Coroutine;
 #[cfg(feature = "korosensei")]
 mod korosensei;
+
+/// Type-erased probe of the running coroutine.
+#[cfg(feature = "korosensei")]
+pub(crate) mod erased;
 
 /// Create a new coroutine.
 #[macro_export]
@@ -55,6 +60,16 @@ pub struct StackInfo {
     /// The maximum limit address of the stack. This is the lowest address
     /// since stacks grow downwards on most modern architectures.
     pub stack_bottom: usize,
+}
+
+/// Remaining stack bytes at `sp` within `infos` — the payload-free core
+/// of [`Coroutine::remaining_stack`], also used by the erased
+/// `maybe_grow` path.
+pub(crate) fn remaining_stack_in(infos: &VecDeque<StackInfo>, sp: usize) -> usize {
+    infos
+        .iter()
+        .find(|info| info.stack_bottom <= sp && sp < info.stack_top)
+        .map_or(0, |info| sp.saturating_sub(info.stack_bottom))
 }
 
 /// Coroutine state abstraction and impl.
@@ -176,20 +191,62 @@ where
         if let CoroutineState::Error(e) = current {
             return Ok(CoroutineState::Error(e));
         }
-        let _current = Self::enter_current(self);
+        // `Yield = ()` coroutines get a defer value for free: `()` is the
+        // only value of its type, so the gate below is the whole check.
+        // Stable Rust cannot specialize on `Yield = ()` inside generic
+        // code (inherent impls overlap, autoref probes collapse to the
+        // fallback), so `type_name` — a compile-time constant per
+        // monomorphization that needs no `'static` bound — is the
+        // discriminator. Other types rely on `set_defer_yield` or the
+        // first real yield; while the slot is empty the coroutine is
+        // invisible to runtime injection.
+        if self.defer_yield.get().is_none() && type_name::<Yield>() == "()" {
+            // SAFETY: gated on `Yield` literally being `()`, which has no
+            // invalid bit patterns — `zeroed` produces its only value.
+            self.defer_yield.set(Some(unsafe { std::mem::zeroed() }));
+            self.sync_defer_flag();
+        }
+        // Publish the type-erased handle for the whole `raw_resume` span:
+        // signal handlers, hooked syscalls, the monitor and the event loop
+        // probe it instead of casting the coroutine pointer themselves.
+        let previous = erased::enter_co(erased::CurrentCo {
+            id: self.id(),
+            co: std::ptr::from_ref(self).cast(),
+            type_tag: type_name::<(Param, Yield, Return)>(),
+            name: korosensei::name_erased::<Param, Yield, Return>,
+            syscall: korosensei::syscall_erased::<Param, Yield, Return>,
+            running: korosensei::running_erased::<Param, Yield, Return>,
+            local: korosensei::local_erased::<Param, Yield, Return>,
+            stack_infos: korosensei::stack_infos_erased::<Param, Yield, Return>,
+            trap: korosensei::trap_erased::<Param, Yield, Return>,
+            suspend: korosensei::suspend_erased::<Param, Yield, Return>,
+            suspend_until: korosensei::suspend_until_erased::<Param, Yield, Return>,
+            cancel: korosensei::cancel_erased::<Param, Yield, Return>,
+        });
+        let result = self.resume_running(arg);
+        erased::exit_co(previous);
+        result
+    }
+
+    /// The resume span proper: state transition, signal handler
+    /// registration, preemption arming, then `raw_resume`.
+    fn resume_running(
+        &mut self,
+        arg: Param,
+    ) -> std::io::Result<CoroutineState<Yield, Return>> {
         self.running()?;
         #[cfg(unix)]
         crate::signal::register_handler(crate::signal::Signal::Cancel, suspender::on_cancel)
             .expect("install SIGVTALRM handler failed !");
         cfg_if::cfg_if! {
             if #[cfg(feature = "preemptive")] {
-                // `type_name` has no `'static` bound, unlike `TypeId`, so this
-                // unit-type check keeps working for non-`'static` coroutines.
-                let is_unit = std::any::type_name::<Param>() == std::any::type_name::<()>()
-                    && std::any::type_name::<Yield>() == std::any::type_name::<()>();
-                // Keep the guard alive across `raw_resume`; dropping it earlier
-                // would remove the notify node before the coroutine runs.
-                let _preempt_once = if is_unit {
+                // Only coroutines holding a defer yield value can be
+                // preempted; `Yield = ()` coroutines got theirs from the
+                // probe above.
+                let _preempt_once = if self.defer_yield.get().is_some() {
+                    // Keep the guard alive across `raw_resume`; dropping it
+                    // earlier would remove the notify node before the
+                    // coroutine runs.
                     Some(crate::monitor::PreemptOnce::new()?)
                 } else {
                     None
@@ -239,4 +296,22 @@ impl_display_by_debug!(
 
 impl_for_named!(Coroutine<'c, Param, Yield, Return>);
 
-impl_current_for!(COROUTINE, Coroutine<'c, Param, Yield, Return>);
+impl<'c, Param, Yield, Return> Coroutine<'c, Param, Yield, Return> {
+    /// Get the coroutine running on this thread, but only when its
+    /// `(Param, Yield, Return)` types are exactly these — verified via
+    /// the `type_name` tag, so a mismatched coroutine yields `None`
+    /// instead of a mis-cast reference.
+    #[must_use]
+    pub fn current<'current>() -> Option<&'current Self> {
+        let running = erased::current_co();
+        if running.id == 0
+            || running.type_tag() != type_name::<(Param, Yield, Return)>()
+        {
+            return None;
+        }
+        // SAFETY: the handle was published by a `resume_with` of this exact
+        // coroutine type and is only valid inside that resume span; the
+        // type tag check above rules out layout-mismatched casts.
+        Some(unsafe { &*running.co.cast::<Self>() })
+    }
+}

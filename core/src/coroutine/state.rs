@@ -18,6 +18,14 @@ where
         new_state: CoroutineState<Yield, Return>,
     ) -> CoroutineState<Yield, Return> {
         let old_state = self.state.replace(new_state);
+        // Publish the payload-free mirror before listeners run, so erased
+        // probes (signal handlers, monitor) observe the new phase.
+        crate::coroutine::erased::encode_state(
+            &new_state,
+            &self.erased[crate::coroutine::erased::ERASED_HEAD],
+            &self.erased[crate::coroutine::erased::ERASED_MID],
+            &self.erased[crate::coroutine::erased::ERASED_AUX],
+        );
         self.on_state_changed(self, old_state, new_state);
         if let CoroutineState::Error(_) = new_state {
             error!("{} {:?}->{:?}", self.name(), old_state, new_state);
@@ -195,6 +203,35 @@ where
             self.name(),
             CoroutineState::<Yield, Return>::Error(msg)
         )))
+    }
+}
+
+impl<Param, Yield, Return> Coroutine<'_, Param, Yield, Return>
+where
+    Yield: Debug + Copy + Eq,
+    Return: Debug + Copy + Eq,
+{
+    /// Set the value used by runtime-injected yields (preempt, cancel,
+    /// syscall wait). The slot is refreshed automatically with every real
+    /// `suspend_with` value, so this is only needed to opt a coroutine
+    /// into injection before its first yield — `Yield = ()` coroutines
+    /// get `()` for free.
+    ///
+    /// While the slot is empty the coroutine is invisible to injection:
+    /// hooked syscalls degrade to synchronous execution.
+    pub fn set_defer_yield(&mut self, value: Yield) {
+        self.defer_yield.set(Some(value));
+        self.sync_defer_flag();
+    }
+
+    /// Mirror `defer_yield.is_some()` into the erased HEAD flag bits.
+    pub(crate) fn sync_defer_flag(&self) {
+        let head = &self.erased[crate::coroutine::erased::ERASED_HEAD];
+        if self.defer_yield.get().is_some() {
+            _ = head.fetch_or(crate::coroutine::erased::FLAG_HAS_DEFER, std::sync::atomic::Ordering::Release);
+        } else {
+            _ = head.fetch_and(!crate::coroutine::erased::FLAG_HAS_DEFER, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 

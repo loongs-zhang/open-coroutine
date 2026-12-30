@@ -1,7 +1,7 @@
 use crate::common::beans::BeanFactory;
 use crate::common::constants::CONFIG_BEAN;
 use crate::config::Config;
-use crate::scheduler::SchedulableCoroutine;
+use crate::coroutine::erased;
 use std::cell::Cell;
 
 const SYSCALL_DEPTH_KEY: &str = "open_coroutine_syscall_depth";
@@ -10,8 +10,9 @@ const SYSCALL_DEPTH_KEY: &str = "open_coroutine_syscall_depth";
 /// coroutine. Dispatch only happens inside coroutines, so the depth is
 /// always 0 on plain threads.
 fn dispatch_depth() -> u32 {
-    SchedulableCoroutine::current()
-        .and_then(|co| co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY))
+    erased::current_co()
+        .local()
+        .and_then(|local| local.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY))
         .map_or(0, Cell::get)
 }
 
@@ -32,8 +33,26 @@ pub(crate) fn is_reentrant() -> bool {
 /// re-enter hooked syscalls (`read` via `available_parallelism`) and
 /// deadlock.
 pub(crate) fn is_bypass() -> bool {
-    !BeanFactory::peek_bean::<Config>(CONFIG_BEAN).is_some_and(Config::hook)
-        || SchedulableCoroutine::current().is_none()
+    if !BeanFactory::peek_bean::<Config>(CONFIG_BEAN).is_some_and(Config::hook) {
+        return true;
+    }
+    let running = erased::current_co();
+    if running.id == 0 {
+        return true;
+    }
+    if running.has_defer() {
+        return false;
+    }
+    // No defer yield value: injected yields are impossible, so dispatch
+    // would deadlock waiting for a park that cannot happen. Debug builds
+    // treat this as a framework contract violation; release falls back
+    // to synchronous execution (equivalent to bypass).
+    debug_assert!(
+        false,
+        "coroutine {} has no defer yield value for syscall dispatch",
+        running.name()
+    );
+    true
 }
 
 /// Marks the dynamic extent of a syscall dispatch on the running coroutine.
@@ -52,15 +71,15 @@ enum ReentrantScope {
 
 impl ReentrantGuard {
     pub(crate) fn new() -> Self {
-        let Some(co) = SchedulableCoroutine::current() else {
+        let Some(local) = erased::current_co().local() else {
             return Self {
                 scope: ReentrantScope::None,
             };
         };
-        if co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY).is_none() {
-            _ = co.put(SYSCALL_DEPTH_KEY, Cell::new(0u32));
+        if local.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY).is_none() {
+            _ = local.put(SYSCALL_DEPTH_KEY, Cell::new(0u32));
         }
-        if let Some(depth) = co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY) {
+        if let Some(depth) = local.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY) {
             depth.set(depth.get().saturating_add(1));
             return Self {
                 scope: ReentrantScope::Coroutine,
@@ -75,8 +94,8 @@ impl ReentrantGuard {
 impl Drop for ReentrantGuard {
     fn drop(&mut self) {
         if matches!(self.scope, ReentrantScope::Coroutine)
-            && let Some(co) = SchedulableCoroutine::current()
-            && let Some(depth) = co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY)
+            && let Some(local) = erased::current_co().local()
+            && let Some(depth) = local.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY)
         {
             depth.set(depth.get().saturating_sub(1));
         }
@@ -263,11 +282,12 @@ macro_rules! impl_facade {
                 let _guard = $crate::syscall::ReentrantGuard::new();
                 let syscall_name = $crate::common::constants::SyscallName::$syscall;
                 $crate::info!("enter syscall {}", syscall_name);
-                if let Some(co) = $crate::scheduler::SchedulableCoroutine::current() {
+                let running = $crate::coroutine::erased::current_co();
+                if running.id != 0 {
                     let new_state = $crate::common::constants::SyscallState::Executing;
-                    if co.syscall((), syscall_name, new_state).is_err() {
+                    if !running.syscall(syscall_name, new_state) {
                         $crate::error!("{} change to syscall {} {} failed !",
-                            co.name(), syscall_name, new_state
+                            running.name(), syscall_name, new_state
                         );
                     }
                 }
@@ -296,11 +316,12 @@ macro_rules! impl_facade {
                 let _guard = $crate::syscall::ReentrantGuard::new();
                 let syscall_name = $crate::common::constants::SyscallName::$syscall;
                 $crate::info!("enter syscall {}", syscall_name);
-                if let Some(co) = $crate::scheduler::SchedulableCoroutine::current() {
+                let running = $crate::coroutine::erased::current_co();
+                if running.id != 0 {
                     let new_state = $crate::common::constants::SyscallState::Executing;
-                    if co.syscall((), syscall_name, new_state).is_err() {
+                    if !running.syscall(syscall_name, new_state) {
                         $crate::error!("{} change to syscall {} {} failed !",
-                            co.name(), syscall_name, new_state
+                            running.name(), syscall_name, new_state
                         );
                     }
                 }
@@ -309,10 +330,8 @@ macro_rules! impl_facade {
                 // layers and can clobber the thread's errno/last-error, so
                 // the syscall's value is preserved across them.
                 let saved_errno = std::io::Error::last_os_error();
-                if let Some(co) = $crate::scheduler::SchedulableCoroutine::current() {
-                    if co.running().is_err() {
-                        $crate::error!("{} change to running state failed !", co.name());
-                    }
+                if running.id != 0 && !running.running() {
+                    $crate::error!("{} change to running state failed !", running.name());
                 }
                 $crate::info!("exit syscall {} {:?} {}", syscall_name, r, saved_errno);
                 if let Some(e) = saved_errno.raw_os_error() {
