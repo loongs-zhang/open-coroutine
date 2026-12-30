@@ -302,8 +302,8 @@ mod tests {
         assert_eq!(fd.raw(), handle);
         assert_eq!(HANDLE::from(fd), handle);
         assert_eq!(SystemFd::from(handle), fd);
-        assert_eq!(fd.as_socket(), 0x1234 as SOCKET);
-        assert_eq!(SystemFd::from(0x1234 as SOCKET), fd);
+        assert_eq!(fd.as_socket(), 0x1234);
+        assert_eq!(SystemFd::from(0x1234), fd);
     }
 
     #[test]
