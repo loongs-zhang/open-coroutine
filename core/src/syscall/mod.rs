@@ -2,17 +2,25 @@ use crate::common::beans::BeanFactory;
 use crate::common::constants::CONFIG_BEAN;
 use crate::config::Config;
 use crate::scheduler::SchedulableCoroutine;
+#[cfg(not(windows))]
 use std::cell::Cell;
 
+#[cfg(not(windows))]
 const SYSCALL_DEPTH_KEY: &str = "open_coroutine_syscall_depth";
 
 /// Returns how many syscall dispatches are currently active on the running
 /// coroutine. Dispatch only happens inside coroutines, so the depth is
 /// always 0 on plain threads.
 fn dispatch_depth() -> u32 {
-    SchedulableCoroutine::current()
-        .and_then(|co| co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY))
-        .map_or(0, Cell::get)
+    cfg_if::cfg_if! {
+        if #[cfg(windows)] {
+            SchedulableCoroutine::current().map_or(0, |co| co.syscall_depth.get())
+        } else {
+            SchedulableCoroutine::current()
+                .and_then(|co| co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY))
+                .map_or(0, Cell::get)
+        }
+    }
 }
 
 /// Whether the running coroutine is already inside an active syscall dispatch
@@ -52,33 +60,58 @@ enum ReentrantScope {
 
 impl ReentrantGuard {
     pub(crate) fn new() -> Self {
-        let Some(co) = SchedulableCoroutine::current() else {
-            return Self {
-                scope: ReentrantScope::None,
-            };
-        };
-        if co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY).is_none() {
-            _ = co.put(SYSCALL_DEPTH_KEY, Cell::new(0u32));
-        }
-        if let Some(depth) = co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY) {
-            depth.set(depth.get().saturating_add(1));
-            return Self {
-                scope: ReentrantScope::Coroutine,
-            };
-        }
-        Self {
-            scope: ReentrantScope::None,
+        cfg_if::cfg_if! {
+            if #[cfg(windows)] {
+                let Some(co) = SchedulableCoroutine::current() else {
+                    return Self {
+                        scope: ReentrantScope::None,
+                    };
+                };
+                co.syscall_depth
+                    .set(co.syscall_depth.get().saturating_add(1));
+                Self {
+                    scope: ReentrantScope::Coroutine,
+                }
+            } else {
+                let Some(co) = SchedulableCoroutine::current() else {
+                    return Self {
+                        scope: ReentrantScope::None,
+                    };
+                };
+                if co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY).is_none() {
+                    _ = co.put(SYSCALL_DEPTH_KEY, Cell::new(0u32));
+                }
+                if let Some(depth) = co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY) {
+                    depth.set(depth.get().saturating_add(1));
+                    return Self {
+                        scope: ReentrantScope::Coroutine,
+                    };
+                }
+                Self {
+                    scope: ReentrantScope::None,
+                }
+            }
         }
     }
 }
 
 impl Drop for ReentrantGuard {
     fn drop(&mut self) {
-        if matches!(self.scope, ReentrantScope::Coroutine)
-            && let Some(co) = SchedulableCoroutine::current()
-            && let Some(depth) = co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY)
-        {
-            depth.set(depth.get().saturating_sub(1));
+        if !matches!(self.scope, ReentrantScope::Coroutine) {
+            return;
+        }
+        let Some(co) = SchedulableCoroutine::current() else {
+            return;
+        };
+        cfg_if::cfg_if! {
+            if #[cfg(windows)] {
+                co.syscall_depth
+                    .set(co.syscall_depth.get().saturating_sub(1));
+            } else {
+                if let Some(depth) = co.get_ref::<Cell<u32>>(SYSCALL_DEPTH_KEY) {
+                    depth.set(depth.get().saturating_sub(1));
+                }
+            }
         }
     }
 }

@@ -37,6 +37,12 @@ pub struct Coroutine<'c, Param, Yield, Return> {
     stack_infos: UnsafeCell<VecDeque<StackInfo>>,
     pub(crate) listeners: VecDeque<&'c dyn Listener<Yield, Return>>,
     pub(crate) local: CoroutineLocal<'c>,
+    /// Active syscall dispatch frames on this coroutine. Kept as a direct
+    /// field so the dispatch gate can read it without touching the
+    /// `CoroutineLocal` map, whose lock primitive (`AcquireSRWLock*`) is
+    /// itself hooked on Windows.
+    #[cfg(windows)]
+    pub(crate) syscall_depth: Cell<u32>,
     pub(crate) priority: Option<c_longlong>,
     /// The value the coroutine yields when the monitor preempts it. The
     /// resumer receives it (`CoroutineState::Suspend(value, _)`), so it is
@@ -488,6 +494,8 @@ where
             state: Cell::new(CoroutineState::Ready),
             listeners: VecDeque::default(),
             local: CoroutineLocal::default(),
+            #[cfg(windows)]
+            syscall_depth: Cell::new(0),
             priority,
             preempt_yield: Cell::new(None),
             cancel_yield: Cell::new(None),

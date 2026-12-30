@@ -12,11 +12,11 @@
 use std::ffi::c_int;
 use std::ffi::c_void;
 use std::sync::LazyLock;
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{HANDLE, WAIT_EVENT};
 use windows_sys::Win32::Networking::WinSock::{
-    FD_SET, LPCONDITIONPROC, LPWSAOVERLAPPED_COMPLETION_ROUTINE, SEND_RECV_FLAGS, SOCKADDR, SOCKET,
-    TIMEVAL, WINSOCK_SHUTDOWN_HOW, WINSOCK_SOCKET_TYPE, WSABUF, WSAEVENT, WSAPOLLFD,
-    WSAPROTOCOL_INFOW,
+    FD_SET, LPCONDITIONPROC, LPWSAOVERLAPPED_COMPLETION_ROUTINE, QOS, SEND_RECV_FLAGS, SOCKADDR,
+    SOCKET, TIMEVAL, WINSOCK_SHUTDOWN_HOW, WINSOCK_SOCKET_TYPE, WSABUF, WSAEVENT, WSAPOLLFD,
+    WSAPROTOCOL_INFOA, WSAPROTOCOL_INFOW,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -31,6 +31,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::IO::OVERLAPPED;
 #[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 use windows_sys::Win32::System::Kernel::EXCEPTION_ROUTINE;
+use windows_sys::Win32::System::Threading::SRWLOCK;
 use windows_sys::core::{BOOL, PCSTR, PCWSTR, PSTR};
 
 macro_rules! impl_real_syscall {
@@ -152,6 +153,33 @@ impl_real_syscall!(
 );
 impl_real_syscall!(
     windows_sys::Win32::Networking::WinSock,
+    WSASocketA(
+        domain: i32,
+        ty: i32,
+        protocol: i32,
+        lpprotocolinfo: *const WSAPROTOCOL_INFOA,
+        g: u32,
+        dw_flags: u32,
+    ) -> SOCKET
+);
+impl_real_syscall!(
+    windows_sys::Win32::Networking::WinSock,
+    WSADuplicateSocketA(s: SOCKET, dwprocessid: u32, lpprotocolinfo: *mut WSAPROTOCOL_INFOA) -> i32
+);
+impl_real_syscall!(
+    windows_sys::Win32::Networking::WinSock,
+    WSAConnect(
+        s: SOCKET,
+        name: *const SOCKADDR,
+        namelen: i32,
+        lpcallerdata: *const WSABUF,
+        lpcalleedata: *mut WSABUF,
+        lpsqos: *const QOS,
+        lpgqos: *const QOS,
+    ) -> i32
+);
+impl_real_syscall!(
+    windows_sys::Win32::Networking::WinSock,
     listen(fd: SOCKET, backlog: i32) -> i32
 );
 impl_real_syscall!(
@@ -231,6 +259,62 @@ impl_real_syscall!(
         addresssize: usize,
         dwmilliseconds: u32,
     ) -> BOOL
+);
+impl_real_syscall!(
+    windows_sys::Win32::System::Threading,
+    AcquireSRWLockExclusive(srwlock: *mut SRWLOCK) -> ()
+);
+impl_real_syscall!(
+    windows_sys::Win32::System::Threading,
+    AcquireSRWLockShared(srwlock: *mut SRWLOCK) -> ()
+);
+impl_real_syscall!(
+    windows_sys::Win32::System::Threading,
+    TryAcquireSRWLockExclusive(srwlock: *mut SRWLOCK) -> u8
+);
+impl_real_syscall!(
+    windows_sys::Win32::System::Threading,
+    TryAcquireSRWLockShared(srwlock: *mut SRWLOCK) -> u8
+);
+impl_real_syscall!(
+    windows_sys::Win32::System::Threading,
+    WaitForSingleObject(hhandle: HANDLE, dwmilliseconds: u32) -> WAIT_EVENT
+);
+impl_real_syscall!(
+    windows_sys::Win32::System::Threading,
+    WaitForSingleObjectEx(hhandle: HANDLE, dwmilliseconds: u32, balertable: BOOL) -> WAIT_EVENT
+);
+impl_real_syscall!(
+    windows_sys::Win32::System::Threading,
+    WaitForMultipleObjects(
+        ncount: u32,
+        lphandles: *const HANDLE,
+        bwaitall: BOOL,
+        dwmilliseconds: u32,
+    ) -> WAIT_EVENT
+);
+impl_real_syscall!(
+    windows_sys::Win32::System::Threading,
+    WaitForMultipleObjectsEx(
+        ncount: u32,
+        lphandles: *const HANDLE,
+        bwaitall: BOOL,
+        dwmilliseconds: u32,
+        balertable: BOOL,
+    ) -> WAIT_EVENT
+);
+impl_real_syscall!(
+    windows_sys::Win32::System::Threading,
+    SleepEx(dwmilliseconds: u32, balertable: BOOL) -> u32
+);
+impl_real_syscall!(
+    windows_sys::Win32::System::Threading,
+    SignalObjectAndWait(
+        hobjecttosignal: HANDLE,
+        hobjecttowaiton: HANDLE,
+        dwmilliseconds: u32,
+        balertable: BOOL,
+    ) -> WAIT_EVENT
 );
 impl_real_syscall!(
     windows_sys::Win32::System::Diagnostics::Debug,

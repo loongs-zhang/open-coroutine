@@ -890,13 +890,17 @@ macro_rules! impl_nio_write_iovec {
     }
 }
 
+pub(crate) mod wait;
+
 syscall_mod!(
     Sleep;
+    SleepEx;
     WSAAccept;
     closesocket;
     WSARecv;
     WSASend;
     WSASocketW;
+    WSASocketA;
     WSAPoll;
     setsockopt;
     accept;
@@ -904,6 +908,8 @@ syscall_mod!(
     WSAIoctl;
     WSAEventSelect;
     WSADuplicateSocketW;
+    WSADuplicateSocketA;
+    WSAConnect;
     listen;
     recv;
     send;
@@ -913,7 +919,14 @@ syscall_mod!(
     select;
     CreateFileW;
     SetFilePointerEx;
-    WaitOnAddress
+    WaitOnAddress;
+    AcquireSRWLockExclusive;
+    AcquireSRWLockShared;
+    WaitForSingleObject;
+    WaitForSingleObjectEx;
+    WaitForMultipleObjects;
+    WaitForMultipleObjectsEx;
+    SignalObjectAndWait
 );
 
 // `std::backtrace` unwind helpers: kernel32 forwarders whose signatures

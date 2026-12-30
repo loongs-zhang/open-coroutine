@@ -2,9 +2,9 @@ use std::ffi::{c_int, c_longlong, c_uint, c_void};
 use std::io::Error;
 use windows_sys::Win32::Foundation::{HANDLE, TRUE};
 use windows_sys::Win32::Networking::WinSock::{
-    FD_SET, IPPROTO, LPCONDITIONPROC, LPWSAOVERLAPPED_COMPLETION_ROUTINE, SEND_RECV_FLAGS,
+    FD_SET, IPPROTO, LPCONDITIONPROC, LPWSAOVERLAPPED_COMPLETION_ROUTINE, QOS, SEND_RECV_FLAGS,
     SOCKADDR, SOCKET, TIMEVAL, WINSOCK_SHUTDOWN_HOW, WINSOCK_SOCKET_TYPE, WSABUF, WSAEVENT,
-    WSAPOLLFD, WSAPROTOCOL_INFOW,
+    WSAPOLLFD, WSAPROTOCOL_INFOA, WSAPROTOCOL_INFOW,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -12,6 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     SET_FILE_POINTER_MOVE_METHOD,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::Threading::SRWLOCK;
 #[cfg(target_env = "gnu")]
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
@@ -152,6 +153,40 @@ unsafe fn attach() -> std::io::Result<()> {
     );
     impl_hook!(
         "ws2_32.dll",
+        WSASOCKETA,
+        WSASocketA(
+            domain: c_int,
+            ty: WINSOCK_SOCKET_TYPE,
+            protocol: IPPROTO,
+            lpprotocolinfo: *const WSAPROTOCOL_INFOA,
+            g: c_uint,
+            dw_flags: c_uint,
+        ) -> SOCKET
+    );
+    impl_hook!(
+        "ws2_32.dll",
+        WSADUPLICATESOCKETA,
+        WSADuplicateSocketA(
+            s: SOCKET,
+            dwprocessid: u32,
+            lpprotocolinfo: *mut WSAPROTOCOL_INFOA,
+        ) -> c_int
+    );
+    impl_hook!(
+        "ws2_32.dll",
+        WSACONNECT,
+        WSAConnect(
+            s: SOCKET,
+            name: *const SOCKADDR,
+            namelen: c_int,
+            lpcallerdata: *const WSABUF,
+            lpcalleedata: *mut WSABUF,
+            lpsqos: *const QOS,
+            lpgqos: *const QOS,
+        ) -> c_int
+    );
+    impl_hook!(
+        "ws2_32.dll",
         LISTEN,
         listen(fd: SOCKET, backlog: c_int) -> c_int
     );
@@ -250,7 +285,15 @@ unsafe fn attach() -> std::io::Result<()> {
             dwmilliseconds: c_uint,
         ) -> BOOL
     );
-    // SEH raise entry: `panic = "unwind"` reaches it through
+    impl_hook!(
+        "kernel32.dll",
+        SLEEPEX,
+        SleepEx(dwmilliseconds: u32, balertable: BOOL) -> u32
+    );    impl_hook!(
+        "kernel32.dll",
+        ACQUIRESRWLOCKSHARED,
+        AcquireSRWLockShared(srwlock: *mut SRWLOCK) -> ()
+    );    // SEH raise entry: `panic = "unwind"` reaches it through
     // `_CxxThrowException` on msvc; on gnu it covers Win32-raised SEH
     // exceptions (Rust panics there go through `_Unwind_RaiseException`,
     // hooked separately below).

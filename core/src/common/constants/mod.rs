@@ -173,6 +173,8 @@ pub enum SyscallName {
     #[cfg(windows)]
     WSASocketW,
     #[cfg(windows)]
+    WSASocketA,
+    #[cfg(windows)]
     ioctlsocket,
     #[cfg(windows)]
     WSAIoctl,
@@ -180,6 +182,10 @@ pub enum SyscallName {
     WSAEventSelect,
     #[cfg(windows)]
     WSADuplicateSocketW,
+    #[cfg(windows)]
+    WSADuplicateSocketA,
+    #[cfg(windows)]
+    WSAConnect,
     send,
     #[cfg(windows)]
     WSASend,
@@ -265,6 +271,26 @@ pub enum SyscallName {
     SetFilePointerEx,
     #[cfg(windows)]
     WaitOnAddress,
+    #[cfg(windows)]
+    AcquireSRWLockExclusive,
+    #[cfg(windows)]
+    AcquireSRWLockShared,
+    #[cfg(windows)]
+    TryAcquireSRWLockExclusive,
+    #[cfg(windows)]
+    TryAcquireSRWLockShared,
+    #[cfg(windows)]
+    WaitForSingleObject,
+    #[cfg(windows)]
+    WaitForSingleObjectEx,
+    #[cfg(windows)]
+    WaitForMultipleObjects,
+    #[cfg(windows)]
+    WaitForMultipleObjectsEx,
+    #[cfg(windows)]
+    SleepEx,
+    #[cfg(windows)]
+    SignalObjectAndWait,
     #[cfg(windows)]
     WSAPoll,
     /// Raw `libc::syscall` entry point — registry key for the generic
