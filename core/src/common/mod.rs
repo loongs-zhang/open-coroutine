@@ -19,6 +19,9 @@ pub(crate) mod macros;
 /// `BeanFactory` impls.
 pub mod beans;
 
+/// Temporary preempt tracing (debug only).
+pub(crate) mod preempt_trace;
+
 /// Suppose a thread in a work-stealing scheduler is idle and looking for the next task to run. To
 /// find an available task, it might do the following:
 ///

@@ -99,6 +99,35 @@ impl<'c, Param, Yield, Return> Coroutine<'c, Param, Yield, Return> {
                         }
                     }
                     if let Some(co) = Self::current() {
+                        #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
+                        let uc_rip =
+                            crate::common::preempt_trace::vmaddr((*context.uc_mcontext).__ss.__rip);
+                        #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
+                        let uc_rip = 0u64;
+                        crate::common::preempt_trace::record(
+                            crate::common::preempt_trace::E_TRAP,
+                            co.id,
+                            sp,
+                            uc_rip,
+                        );
+                        crate::common::preempt_trace::dump();
+                        #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
+                        {
+                            let rip = (*context.uc_mcontext).__ss.__rip;
+                            let rsp = (*context.uc_mcontext).__ss.__rsp;
+                            eprintln!("[trap] co={} raw_rip={rip:#x} raw_rsp={rsp:#x}", co.id);
+                            let mut info: libc::Dl_info = std::mem::zeroed();
+                            if libc::dladdr(rip as *const std::ffi::c_void, &raw mut info) != 0 {
+                                let name = std::ffi::CStr::from_ptr(info.dli_fname);
+                                eprintln!(
+                                    "[trap] rip={rip:#x} image={} fbase={:?}",
+                                    name.to_string_lossy(),
+                                    info.dli_fbase
+                                );
+                            } else {
+                                eprintln!("[trap] dladdr failed rip={rip:#x}");
+                            }
+                        }
                         let stack_ptr_in_bounds = co.stack_ptr_in_bounds(sp);
                         let regs = co.inner.trap_handler().setup_trap_handler(move || {
                             Err(if stack_ptr_in_bounds {
@@ -501,7 +530,43 @@ where
         arg: Param,
     ) -> std::io::Result<CoroutineState<Yield, Return>> {
         Self::setup_trap_handler();
-        match self.inner.resume(arg) {
+        let stacks = self.stack_infos_ref();
+        let (top, bottom) = stacks
+            .front()
+            .map_or((0, 0), |i| (i.stack_top as u64, i.stack_bottom as u64));
+        crate::common::preempt_trace::record(
+            crate::common::preempt_trace::E_RAW_RESUME,
+            self.id,
+            top,
+            bottom,
+        );
+        {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(std::ptr::from_ref(&self.inner).cast::<u8>(), 0x100)
+            };
+            for (i, chunk) in bytes.chunks_exact(8).enumerate() {
+                let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+                if (0x1_0000_0000..0x8000_0000_0000).contains(&v) {
+                    crate::common::preempt_trace::record(
+                        crate::common::preempt_trace::E_INNER_SCAN,
+                        self.id,
+                        (i * 8) as u64,
+                        v,
+                    );
+                }
+            }
+        }
+        let resumed = self.inner.resume(arg);
+        crate::common::preempt_trace::record(
+            crate::common::preempt_trace::E_RESUME_DONE,
+            self.id,
+            match &resumed {
+                CoroutineResult::Yield(_) => 1,
+                CoroutineResult::Return(_) => 2,
+            },
+            psm::stack_pointer() as u64,
+        );
+        match resumed {
             CoroutineResult::Yield(y) => {
                 let current = self.state();
                 match current {

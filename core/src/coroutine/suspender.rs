@@ -191,18 +191,26 @@ mod korosensei {
         /// stored pointing at an uninitialized slot.
         pub(crate) fn init_current(current: &Self) {
             SUSPENDER.with(|s| unsafe {
-                s.as_ptr()
+                let deque = s
+                    .as_ptr()
                     .as_mut()
                     .unwrap_or_else(|| {
                         panic!(
                             "thread:{} init SUSPENDER current failed",
                             std::thread::current().name().unwrap_or("unknown")
                         )
-                    })
-                    .push_front(
-                        std::ptr::from_ref::<Yielder<Param, Yield>>(current.inner)
-                            .cast::<std::ffi::c_void>(),
-                    );
+                    });
+                deque.push_front(
+                    std::ptr::from_ref::<Yielder<Param, Yield>>(current.inner)
+                        .cast::<std::ffi::c_void>(),
+                );
+                crate::common::preempt_trace::record(
+                    crate::common::preempt_trace::E_SUSP_INIT,
+                    std::ptr::from_ref::<Yielder<Param, Yield>>(current.inner)
+                        .cast::<()>() as u64,
+                    deque.len() as u64,
+                    psm::stack_pointer() as u64,
+                );
             });
         }
 
@@ -232,7 +240,7 @@ mod korosensei {
         /// Clean the current.
         pub(crate) fn clean_current() {
             _ = SUSPENDER.try_with(|s| unsafe {
-                _ = s
+                let deque = s
                     .as_ptr()
                     .as_mut()
                     .unwrap_or_else(|| {
@@ -240,17 +248,45 @@ mod korosensei {
                             "thread:{} clean SUSPENDER current failed",
                             std::thread::current().name().unwrap_or("unknown")
                         )
-                    })
-                    .pop_front();
+                    });
+                let front = deque.front().copied().unwrap_or(std::ptr::null());
+                _ = deque.pop_front();
+                crate::common::preempt_trace::record(
+                    crate::common::preempt_trace::E_SUSP_CLEAN,
+                    front as u64,
+                    deque.len() as u64,
+                    psm::stack_pointer() as u64,
+                );
             });
         }
 
         /// Suspend the execution of current coroutine with an arg.
         pub fn suspend_with(&self, arg: Yield) -> Param {
+            crate::common::preempt_trace::record(
+                crate::common::preempt_trace::E_SUSP_WITH_ENTER,
+                std::ptr::from_ref(self.inner).cast::<()>() as u64,
+                psm::stack_pointer() as u64,
+                unsafe {
+                    *(self.inner as *const Yielder<Param, Yield>).cast::<usize>()
+                } as u64,
+            );
             Self::clean_current();
             let param = self.inner.suspend(arg);
+            crate::common::preempt_trace::record(
+                crate::common::preempt_trace::E_SUSP_WITH_EXIT,
+                std::ptr::from_ref(self.inner).cast::<()>() as u64,
+                psm::stack_pointer() as u64,
+                0,
+            );
             Self::init_current(self);
             param
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn depth() -> usize {
+            SUSPENDER
+                .try_with(|s| unsafe { s.as_ptr().as_ref().map_or(0, |d| d.len()) })
+                .unwrap_or(usize::MAX)
         }
     }
 }

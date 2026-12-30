@@ -206,6 +206,7 @@ impl Monitor {
             //monitor线程不执行协程计算任务，每次循环至少wait 1ms
             monitor.blocker.clone().block(Duration::from_millis(1));
         }
+        crate::common::preempt_trace::dump();
         assert_eq!(
             MonitorState::Stopping,
             monitor.state.replace(MonitorState::Stopped)
@@ -215,6 +216,7 @@ impl Monitor {
     #[allow(dead_code)]
     pub(crate) fn stop() {
         Self::get_instance().state.set(MonitorState::Stopping);
+        crate::common::preempt_trace::dump();
     }
 
     /// Iterates all published notify chunks. Chunks are published via CAS

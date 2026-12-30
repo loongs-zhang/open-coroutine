@@ -59,3 +59,6 @@ tempfile = "3"
 cc = "1"
 syn = "3"
 quote = "1"
+
+[patch.crates-io]
+corosensei = { path = "/tmp/corosensei-dbg" }

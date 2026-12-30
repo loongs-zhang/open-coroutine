@@ -77,14 +77,27 @@ unsafe fn suspend_erased<Param, Yield, Return>(co: *const c_void) {
     // SAFETY: `co` is the `Coroutine<Param, Yield, Return>` published by
     // `enter_co` for this very coroutine.
     let co = unsafe { &*co.cast::<Coroutine<'_, Param, Yield, Return>>() };
+    let dbg_co = co.id;
     let Some(value) = co.preempt_yield.take() else {
         return;
     };
+    crate::common::preempt_trace::record(
+        crate::common::preempt_trace::E_SUSPEND_ERASED,
+        dbg_co,
+        psm::stack_pointer() as u64,
+        Suspender::<Param, Yield>::depth() as u64,
+    );
     // The value is consumed, so the monitor must not keep signalling this
     // thread — otherwise the coroutine would be interrupted for nothing.
     #[cfg(feature = "preemptive")]
     crate::monitor::publish_no_value();
     let Some(suspender) = Suspender::<Param, Yield>::current() else {
+        crate::common::preempt_trace::record(
+            crate::common::preempt_trace::E_NO_SUSPENDER,
+            dbg_co,
+            psm::stack_pointer() as u64,
+            0,
+        );
         return;
     };
     let _ = suspender.suspend_with(value);
