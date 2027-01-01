@@ -2,6 +2,7 @@ use crate::common::beans::BeanFactory;
 use crate::common::constants::{
     CURRENT_SCHEDULER_KEY, CoroutineState, OWNER_CTX_KEY, PREEMPT_THRESHOLD, SyscallState,
 };
+use crate::common::event::{self, EventBus, Filter, Subscriber, SubscriptionGuard};
 use crate::common::ordered_work_steal::{OrderedLocalQueue, OrderedWorkStealQueue};
 use crate::common::{get_timeout_time, now};
 use crate::coroutine::Coroutine;
@@ -93,6 +94,7 @@ pub struct Scheduler<'s> {
     name: String,
     stack_size: AtomicUsize,
     listeners: VecDeque<&'s dyn Listener<(), Option<usize>>>,
+    events: Box<EventBus>,
     #[doc = include_str!("../docs/en/ordered-work-steal.md")]
     ready: OrderedLocalQueue<'s, SchedulableCoroutine<'s>>,
     suspend: BinaryHeap<SuspendItem<'s>>,
@@ -158,6 +160,7 @@ impl<'s> Scheduler<'s> {
     #[must_use]
     pub fn new(name: String, stack_size: usize) -> Self {
         Scheduler {
+            events: Box::new(EventBus::new(name.clone())),
             name,
             stack_size: AtomicUsize::new(stack_size),
             listeners: VecDeque::new(),
@@ -238,6 +241,22 @@ impl<'s> Scheduler<'s> {
         self.listeners.push_back(Box::leak(Box::new(listener)));
     }
 
+    /// Subscribe to the coroutine state events published by this scheduler.
+    ///
+    /// The returned guard unregisters the subscriber when dropped. Dropping
+    /// the guard while a publish is in progress defers the removal until the
+    /// dispatch finishes.
+    ///
+    /// # Errors
+    /// if the filters are invalid or a subscription cycle would be created.
+    pub fn subscribe_event(
+        &mut self,
+        subscriber: Box<dyn Subscriber>,
+        filters: &[Filter],
+    ) -> Result<SubscriptionGuard, Error> {
+        self.events.subscribe(subscriber, filters)
+    }
+
     /// Submit a raw coroutine, then the coroutine will be push into ready queue.
     ///
     /// Allow multiple threads to concurrently submit coroutine to the scheduler,
@@ -246,6 +265,7 @@ impl<'s> Scheduler<'s> {
         for listener in self.listeners.clone() {
             co.add_raw_listener(listener);
         }
+        event::bind_owner(&co.local, &self.name);
         let co_id = co.id;
         self.ready.push(co);
         Ok(co_id)
@@ -259,6 +279,7 @@ impl<'s> Scheduler<'s> {
     /// # Errors
     /// if change to ready fails.
     pub fn try_resume(&self, co_id: u64) {
+        let _bus = EventBus::enter_current(&self.events);
         if let Some((_, co)) = self.syscall.remove(&co_id) {
             match co.state() {
                 CoroutineState::Syscall(val, syscall_name, SyscallState::Suspend(_)) => {
@@ -310,6 +331,7 @@ impl<'s> Scheduler<'s> {
         &mut self,
         timeout_time: u64,
     ) -> std::io::Result<(u64, HashMap<u64, Result<Option<usize>, &str>>)> {
+        let _bus = EventBus::enter_current(&self.events);
         let _guard = CoroutineLocalGuard::enter(self);
         let _current = Self::enter_current(self);
         let mut results = HashMap::new();

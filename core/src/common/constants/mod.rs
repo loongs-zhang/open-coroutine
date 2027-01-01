@@ -35,6 +35,9 @@ pub const CURRENT_EVENT_LOOP_KEY: &str = "currentEventLoopKey";
 /// Key of the pool that submitted (owns) a coroutine, stored in its local.
 pub const OWNER_CTX_KEY: &str = "ownerCtxKey";
 
+/// Key of the owning scheduler's event bus injected into a coroutine local.
+pub const CURRENT_EVENT_BUS_KEY: &str = "currentEventBusKey";
+
 /// Default time slice.
 pub const SLICE: Duration = Duration::from_millis(10);
 

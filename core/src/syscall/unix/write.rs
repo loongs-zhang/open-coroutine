@@ -35,7 +35,7 @@ impl<I: WriteSyscall> WriteSyscall for WriteSyscallFacade<I> {
         if crate::syscall::is_bypass() || crate::syscall::is_reentrant() {
             return self.inner.write(fd, buf, len);
         }
-        let _guard = crate::syscall::ReentrantGuard::new();
+        let _guard = crate::syscall::ReentrantGuard::new(crate::syscall::SYSCALL_DEPTH_KEY);
         let syscall_name = crate::common::constants::SyscallName::write;
         crate::info!("enter syscall {}", syscall_name);
         if let Some(co) = crate::scheduler::SchedulableCoroutine::current() {

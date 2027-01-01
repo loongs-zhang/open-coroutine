@@ -59,7 +59,7 @@ impl<I: FutexSyscall> FutexSyscall for FutexSyscallFacade<I> {
         if crate::syscall::is_bypass() || crate::syscall::is_reentrant() {
             return RawFutexSyscall::default().futex(uaddr, op, val, timeout, uaddr2, val3);
         }
-        let _guard = crate::syscall::ReentrantGuard::new();
+        let _guard = crate::syscall::ReentrantGuard::new(crate::syscall::SYSCALL_DEPTH_KEY);
         let syscall_name = crate::common::constants::SyscallName::futex;
         crate::info!("enter syscall {}", syscall_name);
         if let Some(co) = crate::scheduler::SchedulableCoroutine::current() {

@@ -14,6 +14,12 @@ pub mod constants;
 /// Cross-platform file descriptor / handle description.
 pub mod fd;
 
+/// Generic reentrancy guard shared by syscall dispatch and the event bus.
+pub mod reentrant;
+
+/// Synchronous per-scheduler event bus published from coroutine state changes.
+pub mod event;
+
 /// Check <https://www.rustwiki.org.cn/en/reference/introduction.html> for help information.
 pub(crate) mod macros;
 

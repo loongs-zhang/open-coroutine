@@ -418,7 +418,7 @@ fn fallback_syscall(
             (*crate::common::constants::unix::syscall)(number, arg1, arg2, arg3, arg4, arg5, arg6)
         };
     }
-    let _guard = crate::syscall::ReentrantGuard::new();
+    let _guard = crate::syscall::ReentrantGuard::new(crate::syscall::SYSCALL_DEPTH_KEY);
     let syscall_name = crate::common::constants::SyscallName::syscall;
     crate::info!("enter syscall {}", syscall_name);
     if let Some(co) = crate::scheduler::SchedulableCoroutine::current() {
