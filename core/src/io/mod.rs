@@ -22,6 +22,7 @@ cfg_if::cfg_if! {
     if #[cfg(all(windows, feature = "completion_io"))] {
         use std::ffi::c_uint;
         use windows_sys::core::{PCSTR, PSTR};
+        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Networking::WinSock::{
             LPCONDITIONPROC, LPWSAOVERLAPPED_COMPLETION_ROUTINE, SEND_RECV_FLAGS, SOCKADDR,
             SOCKET, WSABUF,
@@ -362,6 +363,7 @@ macro_rules! impl_iocp {
 }
 
 impl_iocp!(accept(fd: SOCKET, addr: *mut SOCKADDR, len: *mut c_int) -> c_int);
+impl_iocp!(connect(fd: SOCKET, address: *const SOCKADDR, len: c_int) -> c_int);
 impl_iocp!(
     WSAAccept(
         fd: SOCKET,
@@ -383,6 +385,8 @@ impl_iocp!(
         lpcompletionroutine: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
     ) -> c_int
 );
+impl_iocp!(ReadFile(hfile: HANDLE, buf: *mut u8, len: u32) -> BOOL);
+impl_iocp!(WriteFile(hfile: HANDLE, buf: *const u8, len: u32) -> BOOL);
 impl_iocp!(send(fd: SOCKET, buf: PCSTR, len: c_int, flags: SEND_RECV_FLAGS) -> c_int);
 impl_iocp!(
     WSASend(
@@ -395,3 +399,14 @@ impl_iocp!(
         lpcompletionroutine: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
     ) -> c_int
 );
+
+/// Removes a file handle from the IOCP overlapped-handle registry.
+///
+/// Called from the hook DLL's `CloseHandle` detour: TLS may already be torn
+/// down when a handle is closed during thread exit, so this only touches the
+/// process-global registry and must never enter the syscall dispatch.
+#[cfg(all(windows, feature = "completion_io"))]
+#[doc(hidden)]
+pub fn forget_overlapped_handle(hobject: usize) {
+    _ = operator::OVERLAPPED_HANDLES.remove(&hobject);
+}

@@ -148,6 +148,23 @@ pub unsafe extern "system" fn DllMain(
     }
 }
 
+#[allow(non_snake_case)]
+extern "system" fn close_handle_detour(hobject: HANDLE) -> BOOL {
+    // `attach` publishes the trampoline into the core's registry before the
+    // hooks are enabled, so the lazy pointer always resolves to the real
+    // entry here.
+    // SAFETY: the trampoline has the declared `CloseHandle` signature.
+    let ret = unsafe { (*open_coroutine_core::common::constants::windows::CloseHandle)(hobject) };
+    if ret != 0 {
+        // A recycled HANDLE value must not be mistaken for an overlapped
+        // file later; only process-global statics are touched so this stays
+        // safe during TLS teardown.
+        #[cfg(feature = "completion_io")]
+        open_coroutine_core::io::forget_overlapped_handle(hobject as usize);
+    }
+    ret
+}
+
 #[allow(clippy::too_many_lines)]
 unsafe fn attach() -> std::io::Result<()> {
     // The following are supported syscall
@@ -172,6 +189,55 @@ unsafe fn attach() -> std::io::Result<()> {
             lpnewfilepointer: *mut c_longlong,
             dwmovemethod: SET_FILE_POINTER_MOVE_METHOD,
         ) -> BOOL
+    );
+    impl_hook!(
+        "kernel32.dll",
+        ReadFile(
+            hfile: HANDLE,
+            lpbuffer: *mut u8,
+            nnumberofbytestoread: u32,
+            lpnumberofbytesread: *mut u32,
+            lpoverlapped: *mut OVERLAPPED,
+        ) -> BOOL
+    );
+    impl_hook!(
+        "kernel32.dll",
+        WriteFile(
+            hfile: HANDLE,
+            lpbuffer: *const u8,
+            nnumberofbytestowrite: u32,
+            lpnumberofbyteswritten: *mut u32,
+            lpoverlapped: *mut OVERLAPPED,
+        ) -> BOOL
+    );
+    // CloseHandle is hooked for IOCP handle-table cleanup only — it has no
+    // async semantics, so the detour calls the real entry point directly and
+    // never enters the syscall dispatch chain. Dispatch would be actively
+    // harmful here: CloseHandle runs during thread/TLS teardown where the
+    // coroutine TLS is already destroyed and `SchedulableCoroutine::current()`
+    // would panic across the FFI boundary (observed as STATUS_STACK_BUFFER_OVERRUN
+    // at process exit). See BUGS.md.
+    let close_handle: &str =
+        open_coroutine_core::common::constants::SyscallName::CloseHandle.into();
+    // SAFETY: `close_handle_detour` has the `CloseHandle` signature.
+    let close_handle_trampoline = unsafe {
+        create_detour(
+            "kernel32.dll",
+            close_handle,
+            close_handle_detour as *const (),
+        )
+    }
+    .unwrap_or_else(|error| panic!("hook {close_handle} failed: {error}"));
+    assert!(
+        !close_handle_trampoline.is_null(),
+        "syscall \"{close_handle}\" not found !"
+    );
+    // Publish the trampoline: the core's `CreateFileW` NIO layer closes
+    // non-overlappable handles through it, so it must not re-enter this
+    // detour.
+    open_coroutine_core::common::constants::register_real_syscall(
+        open_coroutine_core::common::constants::SyscallName::CloseHandle,
+        close_handle_trampoline as usize,
     );
     impl_hook!(
         "ws2_32.dll",

@@ -926,6 +926,8 @@ syscall_mod!(
     connect;
     select;
     CreateFileW;
+    ReadFile;
+    WriteFile;
     SetFilePointerEx;
     WaitOnAddress
 );

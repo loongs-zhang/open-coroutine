@@ -33,6 +33,7 @@ cfg_if::cfg_if! {
         use dashmap::DashMap;
         use std::ffi::{c_longlong, c_uint};
         use windows_sys::core::{PCSTR, PSTR};
+        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Networking::WinSock::{
             LPCONDITIONPROC, LPWSAOVERLAPPED_COMPLETION_ROUTINE, SEND_RECV_FLAGS, SOCKADDR,
             SOCKET, WSABUF,
@@ -625,6 +626,7 @@ macro_rules! impl_iocp {
 }
 
 impl_iocp!(accept(fd: SOCKET, addr: *mut SOCKADDR, len: *mut c_int) -> c_int);
+impl_iocp!(connect(fd: SOCKET, address: *const SOCKADDR, len: c_int) -> c_int);
 impl_iocp!(
     WSAAccept(
         fd: SOCKET,
@@ -646,6 +648,8 @@ impl_iocp!(
         lpcompletionroutine: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
     ) -> c_int
 );
+impl_iocp!(ReadFile(hfile: HANDLE, buf: *mut u8, len: u32) -> BOOL);
+impl_iocp!(WriteFile(hfile: HANDLE, buf: *const u8, len: u32) -> BOOL);
 impl_iocp!(send(fd: SOCKET, buf: PCSTR, len: c_int, flags: SEND_RECV_FLAGS) -> c_int);
 impl_iocp!(
     WSASend(
