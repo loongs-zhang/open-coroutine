@@ -35,6 +35,7 @@ tracing-subscriber = { workspace = true, features = [
 tracing-appender.workspace = true
 time.workspace = true
 cargo_metadata.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

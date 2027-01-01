@@ -147,13 +147,23 @@ the executable's. Consequences:
 
 With `feature = "completion_io"` the socket data plane is wired: `accept`/`WSAAccept`
 (`impl_iocp_read!`), `recv`/`send` (`impl_iocp_read!`/`impl_iocp_write!`),
-and `WSARecv`/`WSASend` (hand-written `Iocp*` impls — their success return is
+`WSARecv`/`WSASend` (hand-written `Iocp*` impls — their success return is
 0 with the byte count written through `lpnumberofbytes*`, not the transferred
-count the macros return). `connect`, `select`, `WSAPoll`, file IO, etc. remain
-`Facade -> Nio -> Raw`. `socket`/`WSASocketW` create `WSA_FLAG_OVERLAPPED`
-sockets tracked in `io::operator::windows::OVERLAPPED_SOCKETS`; overlapped
-ops on untracked sockets are rejected so the caller falls back to NIO
-(BUGS.md B9).
+count the macros return) and `connect` (`impl_iocp_write!` — `ConnectEx` for
+tracked TCP sockets only; non-blocking sockets and non-TCP protocols fall
+back to NIO). File IO is wired too: `CreateFileW` forces
+`FILE_FLAG_OVERLAPPED` for disk/pipe handles and tracks them in
+`io::operator::windows::OVERLAPPED_HANDLES`, so synchronous-style
+`ReadFile`/`WriteFile` (NULL `lpOverlapped`) on those handles run as
+overlapped ops via hand-written `Iocp*` impls with an effectively infinite
+deadline. `select`, `WSAPoll` etc. remain `Facade -> Nio -> Raw`.
+`socket`/`WSASocketW` create `WSA_FLAG_OVERLAPPED` sockets tracked in
+`io::operator::windows::OVERLAPPED_SOCKETS`; overlapped ops on untracked
+sockets/handles are rejected so the caller falls back to NIO (BUGS.md B9).
+A non-blocking fd never enters the completion-IO layers: the
+`impl_iocp_read!`/`impl_iocp_write!` and `impl_io_uring_read!`/
+`impl_io_uring_write!` macros check `is_non_blocking(fd)` and defer to NIO
+first (BUGS.md B29).
 
 - `Facade` (`impl_facade!`): coroutine state transitions + enter/exit logging.
 - `Iocp`: overlapped submission via the completion port, coroutine suspend,
@@ -169,9 +179,13 @@ ops on untracked sockets are rejected so the caller falls back to NIO
 
 The hook patches `WSARecv`, `WSASend`, `WSASocketW`, `setsockopt`, `accept`,
 `WSAAccept`, `connect`, `ioctlsocket`, `listen`, `recv`, `send`, `shutdown`,
-`socket`, `select`, `WSAPoll`, `Sleep`, `CreateFileW`, `SetFilePointerEx`
-(see `hook/src/syscall/windows.rs`). Inside the hook DLL, calls to these
-names resolve to the **hooked** entry points.
+`socket`, `select`, `WSAPoll`, `Sleep`, `CreateFileW`, `SetFilePointerEx`,
+`ReadFile`, `WriteFile` and `CloseHandle` (see
+`hook/src/syscall/windows.rs`). Inside the hook DLL, calls to these
+names resolve to the **hooked** entry points. The `CloseHandle` detour is a
+cleanup-only shim: it calls the real entry directly and never enters the
+dispatch chain, because handles are commonly closed during TLS teardown
+where the coroutine TLS is gone (BUGS.md B30).
 
 Hooked names must never be called by name from inside core — inside the hook
 DLL they resolve to the **hooked** entry points and re-enter the syscall
@@ -180,9 +194,11 @@ dispatch. Originals are exposed as `Lazy` fn-pointer statics in
 per hooked syscall, resolved once from `REAL_SYSCALLS` with a direct-import
 fallback when unhooked — call them as `(*constants::windows::WSARecv)(...)`.
 The Raw layer resolves through `REAL_SYSCALLS` itself; internal callers
-(`Operator::wsarecv`/`wsasend`/`acceptex`/`do_select`,
-`set_non_blocking_flag`) use the statics. `AcceptEx`, `getsockopt`,
-`CreateIoCompletionPort`, `GetQueuedCompletionStatusEx` are not hooked and
+(`Operator::wsarecv`/`wsasend`/`acceptex`/`do_select`/`connect`/`file_op`,
+`set_non_blocking_flag`, the `CreateFileW` NIO layer's `CloseHandle`) use
+the statics. `AcceptEx`, `getsockopt`, `bind`,
+`CreateIoCompletionPort`, `GetQueuedCompletionStatusEx`,
+`PostQueuedCompletionStatus`, `RtlNtStatusToDosError` are not hooked and
 safe to call directly.
 
 ### Known IOCP operator defects
@@ -191,10 +207,25 @@ Fixed on `bugfix20261201`/`iocp20261202` — see BUGS.md for status. Remaining:
 
 - `Operator::async_cancel` returns `Unsupported`; `CancelIoEx` is
   unimplemented (B2).
-- `connect` timeout still maps `WSAETIMEDOUT` back to `WSAEINPROGRESS`
-  (B7); `connect` itself stays on the NIO path.
-- `OVERLAPPED_SOCKETS` entries are never removed on `closesocket` — a
-  recycled fd could pass the overlapped check for a non-overlapped socket.
+- The `connect` timeout maps `WSAETIMEDOUT`/`ETIMEDOUT` back to
+  `WSAEINPROGRESS`/`EINPROGRESS` — verified intentional emulation semantics,
+  wontfix (B7; manual probe `core/tests/connect_retry.rs`).
+- `OVERLAPPED_SOCKETS`/`BOUND_SOCKETS` bookkeeping is cleared on successful
+  `closesocket`, and `OVERLAPPED_HANDLES` is cleared by the `CloseHandle`
+  detour, so a recycled fd/handle cannot pass the overlapped check.
+
+### Reuse existing infrastructure
+
+- Reuse existing building blocks before writing new code: search
+  `core/src/common` (e.g. `get_timeout_time`, `wait_slices`, the
+  `Duration` ↔ `timespec`/`timeval` conversions, `common::fd`, the generic
+  `common::reentrant` guard) and the existing syscall / macro layers
+  (dispatch chains, `REAL_SYSCALLS`, `ReentrantGuard`, ...).
+  Do not hand-roll a parallel utility.
+- When logic is shared (or clearly reusable) across syscalls, modules, or
+  platforms, factor it out into shared infrastructure instead of duplicating
+  it, following existing conventions (free helpers in `common`, no
+  gratuitous new traits/newtypes).
 
 ### Return-value semantics must match the real syscall
 
@@ -211,6 +242,26 @@ return is a socket handle), `IocpWSARecvSyscall` and `IocpWSASendSyscall`
 `impl_iocp_write!` macros, which always return the transferred count. Any
 future `Iocp*` impl for a syscall whose success return is not a byte count
 needs the same hand-written pattern.
+
+### `libc::syscall` interposition (Linux/Android)
+
+`hook/src/syscall/unix.rs` exports a variadic `impl_hook!` detour for
+`syscall(number: c_long, ...)` that forwards the caller's `VaList` unchanged
+to `core::syscall::unix::syscall::syscall`
+(`core/src/syscall/unix/syscall.rs`). That module is **hand-written, not
+`impl_unpreemptive_syscall!`**: trait methods cannot be variadic, and a
+`VaList` passed into a `...` parameter is not forwarded (it arrives as a
+single argument — verified experimentally), so it cannot flow through the
+macro-generated `impl_raw!`. Route arms consume `va_arg` slots per arm
+matching each routed dispatch's signature; the `_` fallback reads the six
+kernel-ABI slots and calls the real `constants::unix::syscall`.
+
+One semantics the router must preserve: every path reports libc-style
+`-1` + `errno`. Raw `syscall` returns `-errno`, so the `_` fallback
+normalizes it back to `-1` + errno
+(`fallback_preserves_libc_minus_one_and_errno`); routed arms go through the
+regular chains, which already speak `-1` + errno. Tests pin this in
+`open-coroutine/tests/futex_co.rs`.
 
 ## Pitfalls already hit (do not repeat)
 
@@ -244,10 +295,12 @@ on master:
 - Windows preemptive mode is flaky (arbitrary-point stack hijack vs
   non-reentrant stdio; fails on master CI) — BUGS.md B1.
 - IOCP backend covers the socket data plane (`accept`/`WSAAccept`/`recv`/
-  `send`/`WSARecv`/`WSASend`); `connect`, file IO, `select`/`WSAPoll` stay
+  `send`/`WSARecv`/`WSASend`) plus `connect` (`ConnectEx`, TCP-only) and
+  overlapped file IO (`CreateFileW`-forced handles); `select`/`WSAPoll` stay
   NIO — BUGS.md B9.
 - `connect` maps `WSAETIMEDOUT` back to `WSAEINPROGRESS` on timeout
-  (`core/src/syscall/windows/connect.rs`, BUGS.md B7).
+  (`core/src/syscall/windows/connect.rs`, BUGS.md B7, wontfix with manual
+  probe).
 - `select`/`WSAPoll` NIO emulation edge cases are not exhaustively verified
   (BUGS.md B8).
 
