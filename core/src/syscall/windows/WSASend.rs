@@ -28,6 +28,7 @@ struct IocpWSASendSyscall<I: WSASendSyscall> {
 
 #[cfg(all(windows, feature = "completion_io"))]
 impl<I: WSASendSyscall> WSASendSyscall for IocpWSASendSyscall<I> {
+    #[allow(clippy::too_many_lines)]
     fn WSASend(
         &self,
         fd: SOCKET,
@@ -52,6 +53,20 @@ impl<I: WSASendSyscall> WSASendSyscall for IocpWSASendSyscall<I> {
                 lpcompletionroutine,
             );
         }
+        // Overlapped submissions on a non-blocking socket stay pending
+        // instead of failing with WSAEWOULDBLOCK; defer to NIO.
+        if crate::common::fd::is_non_blocking(fd) {
+            return self.inner.WSASend(
+                fd,
+                buf,
+                dwbuffercount,
+                lpnumberofbytessent,
+                dwflags,
+                lpoverlapped,
+                lpcompletionroutine,
+            );
+        }
+
         if let Ok(arc) = crate::io::EventLoops::WSASend(
             fd,
             buf,

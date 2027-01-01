@@ -28,6 +28,7 @@ struct IocpWSARecvSyscall<I: WSARecvSyscall> {
 
 #[cfg(all(windows, feature = "completion_io"))]
 impl<I: WSARecvSyscall> WSARecvSyscall for IocpWSARecvSyscall<I> {
+    #[allow(clippy::too_many_lines)]
     fn WSARecv(
         &self,
         fd: SOCKET,
@@ -52,6 +53,20 @@ impl<I: WSARecvSyscall> WSARecvSyscall for IocpWSARecvSyscall<I> {
                 lpcompletionroutine,
             );
         }
+        // Overlapped submissions on a non-blocking socket stay pending
+        // instead of failing with WSAEWOULDBLOCK; defer to NIO.
+        if crate::common::fd::is_non_blocking(fd) {
+            return self.inner.WSARecv(
+                fd,
+                buf,
+                dwbuffercount,
+                lpnumberofbytesrecvd,
+                lpflags,
+                lpoverlapped,
+                lpcompletionroutine,
+            );
+        }
+
         if let Ok(arc) = crate::io::EventLoops::WSARecv(
             fd,
             buf,

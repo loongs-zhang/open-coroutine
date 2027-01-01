@@ -33,6 +33,12 @@ impl<I: AcceptSyscall> AcceptSyscall for IocpAcceptSyscall<I> {
         if crate::syscall::is_bypass() {
             return self.inner.accept(fd, address, address_len);
         }
+        // Overlapped submissions on a non-blocking socket stay pending
+        // instead of failing with WSAEWOULDBLOCK; defer to NIO.
+        if crate::common::fd::is_non_blocking(fd) {
+            return self.inner.accept(fd, address, address_len);
+        }
+
         if let Ok(arc) = crate::io::EventLoops::accept(fd, address, address_len) {
             if let Some(co) = SchedulableCoroutine::current()
                 && let CoroutineState::Syscall((), syscall, SyscallState::Executing) = co.state()

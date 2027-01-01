@@ -113,6 +113,13 @@ macro_rules! impl_iocp_read {
                 use $crate::common::constants::{CoroutineState, SyscallState};
                 use $crate::scheduler::{SchedulableCoroutine, SchedulableSuspender};
 
+                // Overlapped submissions on a non-blocking socket stay
+                // pending instead of failing with WSAEWOULDBLOCK, which
+                // would suspend the caller indefinitely; defer to NIO.
+                if $crate::common::fd::is_non_blocking($fd) {
+                    return self.inner.$syscall($fd, $($arg, )*);
+                }
+
                 if $crate::syscall::is_bypass() {
                     return self.inner.$syscall($fd, $($arg, )*);
                 }
@@ -208,6 +215,13 @@ macro_rules! impl_iocp_write {
             ) -> $result {
                 use $crate::common::constants::{CoroutineState, SyscallState};
                 use $crate::scheduler::{SchedulableCoroutine, SchedulableSuspender};
+
+                // Overlapped submissions on a non-blocking socket stay
+                // pending instead of failing with WSAEWOULDBLOCK, which
+                // would suspend the caller indefinitely; defer to NIO.
+                if $crate::common::fd::is_non_blocking($fd) {
+                    return self.inner.$syscall($fd, $($arg, )*);
+                }
 
                 if $crate::syscall::is_bypass() {
                     return self.inner.$syscall($fd, $($arg, )*);
@@ -317,7 +331,7 @@ macro_rules! impl_nio_read {
                         break;
                     }
                     let error_kind = std::io::Error::last_os_error().kind();
-                    if error_kind == std::io::ErrorKind::WouldBlock {
+                    if error_kind == std::io::ErrorKind::WouldBlock && blocking {
                         //wait read event
                         left_time = start_time
                             .saturating_add($crate::common::fd::get_recv_time_limit($fd))
@@ -483,7 +497,7 @@ macro_rules! impl_nio_read_buf {
                         }
                     }
                     let error_kind = std::io::Error::last_os_error().kind();
-                    if error_kind == std::io::ErrorKind::WouldBlock {
+                    if error_kind == std::io::ErrorKind::WouldBlock && blocking {
                         //wait read event
                         left_time = start_time
                             .saturating_add($crate::common::fd::get_recv_time_limit($fd))
@@ -605,7 +619,7 @@ macro_rules! impl_nio_read_iovec {
                             offset = received.saturating_sub(stage);
                         }
                         let error_kind = std::io::Error::last_os_error().kind();
-                        if error_kind == std::io::ErrorKind::WouldBlock {
+                        if error_kind == std::io::ErrorKind::WouldBlock && blocking {
                             //wait read event
                             left_time = start_time
                                 .saturating_add($crate::common::fd::get_recv_time_limit($fd))
@@ -713,7 +727,7 @@ macro_rules! impl_nio_write_buf {
                         }
                     }
                     let error_kind = std::io::Error::last_os_error().kind();
-                    if error_kind == std::io::ErrorKind::WouldBlock {
+                    if error_kind == std::io::ErrorKind::WouldBlock && blocking {
                         //wait write event
                         left_time = start_time
                             .saturating_add($crate::common::fd::get_send_time_limit($fd))
@@ -833,7 +847,7 @@ macro_rules! impl_nio_write_iovec {
                             offset = sent.saturating_sub(stage);
                         }
                         let error_kind = std::io::Error::last_os_error().kind();
-                        if error_kind == std::io::ErrorKind::WouldBlock {
+                        if error_kind == std::io::ErrorKind::WouldBlock && blocking {
                             //wait write event
                             left_time = start_time
                                 .saturating_add($crate::common::fd::get_send_time_limit($fd))
